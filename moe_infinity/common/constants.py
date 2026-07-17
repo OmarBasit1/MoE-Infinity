@@ -39,7 +39,11 @@ MODEL_MAPPING_TYPES = {
     "gptoss": 4,
     "qwen3": 5,
     "dbrx": 4,
-    "olmoe": 4,
+    # OLMoE experts are named gate_proj/up_proj/down_proj and land in the
+    # offload store in that order, which is the DeepSeek (type 5) slot layout
+    # in MoEMLP::ForwardHelper; type 4 (Mixtral w1/w2/w3) would swap the
+    # up/down projections.
+    "olmoe": 5,
     "jamba": 4,
 }
 

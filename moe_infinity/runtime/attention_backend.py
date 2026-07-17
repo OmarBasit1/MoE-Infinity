@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol, cast, runtime_checkable
 
@@ -99,25 +100,7 @@ class PagedAttentionBackend:
         self.spec = spec
         self.num_gpu_blocks = int(num_gpu_blocks)
         self.device = device
-
-        x = 8
-        self.k_cache = torch.zeros(
-            self.num_gpu_blocks,
-            spec.num_kv_heads,
-            spec.head_dim // x,
-            spec.block_size,
-            x,
-            dtype=spec.dtype,
-            device=device,
-        )
-        self.v_cache = torch.zeros(
-            self.num_gpu_blocks,
-            spec.num_kv_heads,
-            spec.head_dim,
-            spec.block_size,
-            dtype=spec.dtype,
-            device=device,
-        )
+        self._x = 8
 
         self._use_flashinfer = False
         self._fi_workspace = None
@@ -134,6 +117,7 @@ class PagedAttentionBackend:
                     workspace = flashinfer_utils.get_workspace(device)
                     self._fi_workspace = workspace
                     self._fi_kv_cache = torch.zeros(
+                        spec.num_layers,
                         self.num_gpu_blocks,
                         2,
                         spec.block_size,
@@ -155,6 +139,8 @@ class PagedAttentionBackend:
                         )
                     )
                     self._use_flashinfer = True
+                    if os.environ.get("MOE_DEBUG_DISABLE_FLASHINFER"):
+                        self._use_flashinfer = False
                 except Exception:
                     self._use_flashinfer = False
                     self._fi_workspace = None
@@ -162,11 +148,51 @@ class PagedAttentionBackend:
                     self._fi_prefill = None
                     self._fi_decode = None
 
+        # The custom-kernel cache is only ever read by _decode_forward's
+        # non-FlashInfer branch; when a *real* CUDA FlashInfer setup is
+        # active it's written every step (write_kv) and never read — a full
+        # second copy of the KV cache wasted. Skip allocating it in that
+        # case. Guarded on device.type == "cuda" (not just _use_flashinfer)
+        # because tests exercise FlashInfer code paths on CPU via a fake
+        # module that doesn't care about device — those still need a real
+        # k_cache/v_cache to test the non-FlashInfer path directly.
+        self._skip_kv_cache = self._use_flashinfer and device.type == "cuda"
+        if self._skip_kv_cache:
+            self.k_cache = torch.empty(0, dtype=spec.dtype, device=device)
+            self.v_cache = torch.empty(0, dtype=spec.dtype, device=device)
+            return
+
+        # Leading num_layers axis: every decoder layer's *PagedAttention
+        # class shares this one backend instance (via a classvar), so each
+        # layer needs its own cache slice or a later layer's write clobbers
+        # an earlier layer's K/V before it's ever read back on the next step.
+        x = self._x
+        self.k_cache = torch.zeros(
+            spec.num_layers,
+            self.num_gpu_blocks,
+            spec.num_kv_heads,
+            spec.head_dim // x,
+            spec.block_size,
+            x,
+            dtype=spec.dtype,
+            device=device,
+        )
+        self.v_cache = torch.zeros(
+            spec.num_layers,
+            self.num_gpu_blocks,
+            spec.num_kv_heads,
+            spec.head_dim,
+            spec.block_size,
+            dtype=spec.dtype,
+            device=device,
+        )
+
     def write_kv(
         self,
         key: torch.Tensor,
         value: torch.Tensor,
         slot_mapping: torch.Tensor,
+        layer_idx: int = 0,
     ) -> None:
         if key.shape != value.shape:
             raise ValueError("key and value must have the same shape")
@@ -182,6 +208,8 @@ class PagedAttentionBackend:
             raise ValueError("num_kv_heads mismatch with cache spec")
         if head_dim != self.spec.head_dim:
             raise ValueError("head_dim mismatch with cache spec")
+        if not 0 <= layer_idx < self.spec.num_layers:
+            raise ValueError("layer_idx out of range for cache spec")
 
         x = self.k_cache.shape[-1]
         block_size = self.spec.block_size
@@ -202,18 +230,21 @@ class PagedAttentionBackend:
                     "slot_mapping points past allocated GPU blocks"
                 )
 
-            self.k_cache[block_id, :, :, token_offset, :] = k_src[i].reshape(
-                self.spec.num_kv_heads,
-                self.spec.head_dim // x,
-                x,
+            self.k_cache[layer_idx, block_id, :, :, token_offset, :] = (
+                k_src[i].reshape(
+                    self.spec.num_kv_heads,
+                    self.spec.head_dim // x,
+                    x,
+                )
             )
-            self.v_cache[block_id, :, :, token_offset] = v_src[i]
+            self.v_cache[layer_idx, block_id, :, :, token_offset] = v_src[i]
 
     def write_kv_flashinfer(
         self,
         key: torch.Tensor,
         value: torch.Tensor,
         slot_mapping: torch.Tensor,
+        layer_idx: int = 0,
     ) -> None:
         if self._fi_kv_cache is None:
             raise RuntimeError("FlashInfer KV cache is not initialized")
@@ -231,6 +262,8 @@ class PagedAttentionBackend:
             raise ValueError("num_kv_heads mismatch with cache spec")
         if head_dim != self.spec.head_dim:
             raise ValueError("head_dim mismatch with cache spec")
+        if not 0 <= layer_idx < self.spec.num_layers:
+            raise ValueError("layer_idx out of range for cache spec")
 
         k_src = key.to(device=self.device, dtype=self.spec.dtype)
         v_src = value.to(device=self.device, dtype=self.spec.dtype)
@@ -249,8 +282,8 @@ class PagedAttentionBackend:
                     "slot_mapping points past allocated GPU blocks"
                 )
 
-            self._fi_kv_cache[block_id, 0, token_offset] = k_src[i]
-            self._fi_kv_cache[block_id, 1, token_offset] = v_src[i]
+            self._fi_kv_cache[layer_idx, block_id, 0, token_offset] = k_src[i]
+            self._fi_kv_cache[layer_idx, block_id, 1, token_offset] = v_src[i]
 
     def forward(
         self,
@@ -265,6 +298,7 @@ class PagedAttentionBackend:
         attention_metadata: Optional[
             AttentionMetadata | RuntimeAttentionMetadata
         ] = None,
+        layer_idx: int = 0,
     ) -> torch.Tensor:
         _ = kv_cache
         metadata = (
@@ -279,18 +313,38 @@ class PagedAttentionBackend:
             slot_mapping = self._get_slot_mapping(metadata)
             if slot_mapping is None:
                 raise ValueError("prefill requires slot_mapping")
-            self.write_kv(key, value, slot_mapping)
+            if not self._skip_kv_cache:
+                self.write_kv(key, value, slot_mapping, layer_idx=layer_idx)
             if self._flashinfer_enabled():
-                self.write_kv_flashinfer(key, value, slot_mapping)
+                self.write_kv_flashinfer(
+                    key, value, slot_mapping, layer_idx=layer_idx
+                )
             return self._prefill_forward(
                 query,
                 key,
                 value,
                 metadata=metadata,
                 scale=scale,
+                layer_idx=layer_idx,
             )
 
-        return self._decode_forward(query, metadata, scale=scale)
+        # Decode must also write this step's own K/V into the cache before
+        # attending, or every decode step keeps reading only the prefill's
+        # (or first chunk's) frozen KV and never sees any token generated
+        # after it — the model attends to a fixed context while the query
+        # keeps advancing, producing incoherent output past the first token.
+        slot_mapping = self._get_slot_mapping(metadata)
+        if slot_mapping is None:
+            raise ValueError("decode requires slot_mapping")
+        if not self._skip_kv_cache:
+            self.write_kv(key, value, slot_mapping, layer_idx=layer_idx)
+        if self._flashinfer_enabled():
+            self.write_kv_flashinfer(
+                key, value, slot_mapping, layer_idx=layer_idx
+            )
+        return self._decode_forward(
+            query, metadata, scale=scale, layer_idx=layer_idx
+        )
 
     def _prefill_forward(
         self,
@@ -299,6 +353,7 @@ class PagedAttentionBackend:
         value: torch.Tensor,
         metadata: Optional[AttentionMetadata | RuntimeAttentionMetadata] = None,
         scale: Optional[float] = None,
+        layer_idx: int = 0,
     ) -> torch.Tensor:
         if query.ndim != 3 or key.ndim != 3 or value.ndim != 3:
             raise ValueError(
@@ -328,7 +383,7 @@ class PagedAttentionBackend:
             )
             return cast(
                 torch.Tensor,
-                self._fi_prefill.run(query_src, self._fi_kv_cache),
+                self._fi_prefill.run(query_src, self._fi_kv_cache[layer_idx]),
             )
 
         q = (
@@ -387,6 +442,7 @@ class PagedAttentionBackend:
         query: torch.Tensor,
         metadata: AttentionMetadata | RuntimeAttentionMetadata,
         scale: Optional[float] = None,
+        layer_idx: int = 0,
     ) -> torch.Tensor:
         if query.ndim == 2:
             query = query.unsqueeze(0)
@@ -413,7 +469,7 @@ class PagedAttentionBackend:
             )
             return cast(
                 torch.Tensor,
-                self._fi_decode.run(query_src, self._fi_kv_cache),
+                self._fi_decode.run(query_src, self._fi_kv_cache[layer_idx]),
             )
 
         block_tables = self._get_block_tables(metadata)
@@ -430,8 +486,8 @@ class PagedAttentionBackend:
 
         return paged_attention_fwd(
             query=query.to(self.device, dtype=self.spec.dtype),
-            key_cache=self.k_cache,
-            value_cache=self.v_cache,
+            key_cache=self.k_cache[layer_idx],
+            value_cache=self.v_cache[layer_idx],
             block_tables=block_tables.to(self.device),
             seq_lens=seq_lens.to(self.device),
             scale=attn_scale,
@@ -468,8 +524,23 @@ class PagedAttentionBackend:
             dtype=torch.int32,
             device=self.device,
         )
+        # Chunked prefill: a non-first chunk contributes fewer query rows
+        # (query_lens) than the KV it attends to (seq_lens = context + new).
+        # FlashInfer aligns queries to the last qo_len positions with
+        # causal=True, which is exactly chunk semantics.
+        query_lens = getattr(metadata, "query_lens", None)
+        if query_lens is not None:
+            qo_lens_i32 = query_lens.to(
+                self.device, dtype=torch.int32
+            ).reshape(-1)
+            if int(qo_lens_i32.shape[0]) != batch_size:
+                raise ValueError(
+                    "query_lens must have one entry per sequence"
+                )
+        else:
+            qo_lens_i32 = seq_lens_i32
         if batch_size > 0:
-            qo_indptr[1:] = torch.cumsum(seq_lens_i32, dim=0)
+            qo_indptr[1:] = torch.cumsum(qo_lens_i32, dim=0)
 
         block_size = int(self.spec.block_size)
         kv_indptr_vals = [0]
@@ -528,6 +599,12 @@ class PagedAttentionBackend:
         if self._fi_prefill is None:
             raise RuntimeError("FlashInfer prefill wrapper is unavailable")
 
+        # NOTE: flashinfer's plan() defaults causal=False and q_data_type=
+        # float16. Both must be passed explicitly: omitting causal makes
+        # prefill (and chunked prefill attending to prior-chunk KV) attend
+        # over the full kv range non-causally, and the default float16
+        # q_data_type mismatches our bf16 tensors, raising ValueError from
+        # flashinfer's _check_cached_qkv_data_type on every prefill.
         try:
             self._fi_prefill.plan(
                 qo_indptr,
@@ -538,6 +615,9 @@ class PagedAttentionBackend:
                 self.spec.num_kv_heads,
                 self.spec.head_dim,
                 self.spec.block_size,
+                causal=True,
+                q_data_type=self.spec.dtype,
+                kv_data_type=self.spec.dtype,
             )
         except TypeError:
             self._fi_prefill.plan(
@@ -549,7 +629,6 @@ class PagedAttentionBackend:
                 self.spec.num_kv_heads,
                 self.spec.head_dim,
                 self.spec.block_size,
-                causal=True,
             )
 
     def _call_decode_plan(
@@ -563,6 +642,11 @@ class PagedAttentionBackend:
         if self._fi_decode is None:
             raise RuntimeError("FlashInfer decode wrapper is unavailable")
 
+        # Same q/kv dtype mismatch as the prefill path (see _call_prefill_plan):
+        # flashinfer's default q_data_type is float16, which doesn't match our
+        # bf16 tensors. `data_type=` (used in the except fallback below) is a
+        # deprecated alias that silently fails to thread through correctly in
+        # this flashinfer version — q_data_type is the one that actually works.
         try:
             self._fi_decode.plan(
                 kv_indptr,
@@ -572,6 +656,8 @@ class PagedAttentionBackend:
                 self.spec.num_kv_heads,
                 self.spec.head_dim,
                 self.spec.block_size,
+                pos_encoding_mode="NONE",
+                q_data_type=query_dtype,
             )
         except TypeError:
             self._fi_decode.plan(

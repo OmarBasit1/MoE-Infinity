@@ -147,6 +147,7 @@ class ChatCompletionRequest(BaseModel):
     frequency_penalty: Optional[float] = 0.0
     logit_bias: Optional[Dict[str, float]] = None
     user: Optional[str] = None
+    ignore_eos: Optional[bool] = False
 
     def to_hf_params(
         self,
@@ -181,6 +182,7 @@ class CompletionRequest(BaseModel):
     response_format: Optional[ResponseFormat] = None
     logit_bias: Optional[Dict[str, float]] = None
     user: Optional[str] = None
+    ignore_eos: Optional[bool] = False
 
     def to_hf_params(
         self,

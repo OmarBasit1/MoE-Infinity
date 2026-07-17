@@ -1,5 +1,6 @@
 # pyright: reportMissingImports=false, reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false, reportUnannotatedClassAttribute=false, reportUninitializedInstanceVariable=false, reportPrivateUsage=false, reportPrivateLocalImportUsage=false, reportUnusedImport=false, reportUnusedCallResult=false, reportUnknownParameterType=false, reportMissingParameterType=false, reportExplicitAny=false, reportAny=false, reportArgumentType=false, reportOperatorIssue=false, reportImplicitStringConcatenation=false, reportUnnecessaryComparison=false, reportUnreachable=false, reportMissingTypeArgument=false, reportDeprecated=false, reportGeneralTypeIssues=false
 
+import logging
 import os
 import warnings
 from typing import Any, Callable, Dict, Optional, Union
@@ -9,6 +10,8 @@ import torch
 import moe_infinity
 
 warnings.filterwarnings("ignore")
+
+logger = logging.getLogger(__name__)
 
 
 class MoE:
@@ -352,6 +355,7 @@ class MoE:
             head_dim=int(head_dim),
             dtype=self._resolve_torch_dtype(model_config),
             block_size=16,
+            num_layers=max(1, int(num_layers)),
         )
 
         block_size_bytes = kv_spec.page_size_bytes * max(1, int(num_layers))
@@ -372,7 +376,17 @@ class MoE:
                 num_gpu_blocks=num_gpu_blocks,
                 device=device,
             )
+            logger.warning(
+                "Paged attention backend constructed (num_gpu_blocks=%d, "
+                "flashinfer=%s)",
+                num_gpu_blocks,
+                attention_backend._use_flashinfer,
+            )
         except Exception:
+            logger.exception(
+                "Failed to construct PagedAttentionBackend; falling back to "
+                "non-paged attention"
+            )
             attention_backend = None
         transfer_scheduler = UnifiedTransferScheduler()
         kv_offload_coordinator = None
@@ -523,6 +537,8 @@ class MoE:
         paged_class_names = {
             "DeepseekV2PagedAttention",
             "DeepseekV3PagedAttention",
+            "OlmoePagedAttention",
+            "Qwen3PagedAttention",
         }
         classes: list[type[Any]] = []
         seen: set[type[Any]] = set()

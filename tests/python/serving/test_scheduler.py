@@ -80,6 +80,10 @@ def _make_group(request_id: str, seq_id: int, prompt_len: int) -> SequenceGroup:
 
 
 def test_fcfs_admission_order() -> None:
+    # Scheduler admits at most one prefill sequence-group per step (keeps
+    # plain/chunked/phase_exclusive modes structurally comparable and avoids
+    # packing ragged prefills into one padded batch row), so two waiting
+    # groups are admitted FCFS across two schedule() calls, not one.
     cache = _make_cache()
     scheduler = Scheduler(cache, max_batch_size=8, max_tokens_per_step=128)
 
@@ -88,12 +92,17 @@ def test_fcfs_admission_order() -> None:
     scheduler.add_request(req1)
     scheduler.add_request(req2)
 
-    output = scheduler.schedule()
+    first = scheduler.schedule()
+    assert first.prefill_seq_ids == [1]
+    assert first.prefill_chunk_sizes == [3]
+    assert first.decode_seq_ids == []
+    assert first.preempted_seq_ids == []
+    assert first.num_prefill_tokens == 3
 
-    assert output.prefill_seq_ids == [1, 2]
-    assert output.decode_seq_ids == []
-    assert output.preempted_seq_ids == []
-    assert output.num_prefill_tokens == 5
+    second = scheduler.schedule()
+    assert second.prefill_seq_ids == [2]
+    assert second.prefill_chunk_sizes == [2]
+    assert second.num_prefill_tokens == 2
 
 
 def test_memory_pressure_preemption() -> None:

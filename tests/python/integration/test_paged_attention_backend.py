@@ -34,10 +34,10 @@ def test_write_kv_and_read_back() -> None:
         slot = int(slot_mapping[i].item())
         block_id = slot // backend.spec.block_size
         token_offset = slot % backend.spec.block_size
-        k_cached = backend.k_cache[block_id, :, :, token_offset, :].reshape(
+        k_cached = backend.k_cache[0, block_id, :, :, token_offset, :].reshape(
             2, 8
         )
-        v_cached = backend.v_cache[block_id, :, :, token_offset]
+        v_cached = backend.v_cache[0, block_id, :, :, token_offset]
         torch.testing.assert_close(k_cached, key[i])
         torch.testing.assert_close(v_cached, value[i])
 

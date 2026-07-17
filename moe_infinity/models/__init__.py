@@ -19,12 +19,14 @@ from .nllb_moe import SyncNllbMoeSparseMLP
 from .olmoe import SyncOlmoeMoEBlock
 from .qwen import Qwen3MoEBlock
 
-# Qwen3PagedAttention is lazily imported to avoid a circular dependency:
-# model_offload -> moe_infinity.models -> qwen3_paged_attention
+# Qwen3PagedAttention / OlmoePagedAttention are lazily imported to avoid a
+# circular dependency:
+# model_offload -> moe_infinity.models -> *_paged_attention
 #   -> moe_infinity.runtime.attention_backend -> (back to runtime)
 
 __all__ = [
     "DeepseekMoEBlock",
+    "OlmoePagedAttention",
     "Qwen3MoEBlock",
     "Qwen3PagedAttention",
     "SyncDbrxFFNBlock",
@@ -46,4 +48,8 @@ def __getattr__(name: str):
         from .qwen3_paged_attention import Qwen3PagedAttention
 
         return Qwen3PagedAttention
+    if name == "OlmoePagedAttention":
+        from .olmoe_paged_attention import OlmoePagedAttention
+
+        return OlmoePagedAttention
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

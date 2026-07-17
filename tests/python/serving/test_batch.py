@@ -84,6 +84,7 @@ def _make_cache() -> PagedKVCache:
 def test_scheduler_output_creation() -> None:
     output = SchedulerOutput(
         prefill_seq_ids=[1, 2],
+        prefill_chunk_sizes=[5, 3],
         decode_seq_ids=[3],
         preempted_seq_ids=[4],
         num_prefill_tokens=8,
@@ -91,10 +92,19 @@ def test_scheduler_output_creation() -> None:
     )
 
     assert output.prefill_seq_ids == [1, 2]
+    assert output.prefill_chunk_sizes == [5, 3]
     assert output.decode_seq_ids == [3]
     assert output.preempted_seq_ids == [4]
     assert output.num_prefill_tokens == 8
     assert output.num_decode_tokens == 1
+
+
+def test_scheduler_output_chunk_size_mismatch_raises() -> None:
+    try:
+        SchedulerOutput(prefill_seq_ids=[1, 2], prefill_chunk_sizes=[5])
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError for mismatched chunk sizes")
 
 
 def test_batch_builder_prefill_only() -> None:
@@ -114,7 +124,7 @@ def test_batch_builder_prefill_only() -> None:
     cache.allocate_sequence(11, num_tokens=2)
 
     metadata = BatchBuilder.from_scheduler_output(
-        SchedulerOutput(prefill_seq_ids=[10, 11]),
+        SchedulerOutput(prefill_seq_ids=[10, 11], prefill_chunk_sizes=[3, 2]),
         sequences,
         cache,
     )
@@ -154,7 +164,9 @@ def test_batch_builder_decode_only() -> None:
     assert metadata.seq_ids == [20, 21, 22]
     assert metadata.input_token_ids == [3, 5, 6]
     assert metadata.seq_lengths == [1, 1, 1]
-    assert metadata.context_lengths == [3, 2, 1]
+    # num_computed_tokens already counts the token fed this step; its own
+    # position (and cache slot) is one less.
+    assert metadata.context_lengths == [2, 1, 0]
     assert metadata.is_prefill == [False, False, False]
     assert metadata.block_tables == [[0], [1], [2]]
     assert metadata.token_offsets == [0, 1, 2, 3]
@@ -178,7 +190,11 @@ def test_batch_builder_mixed() -> None:
     cache.allocate_sequence(32, num_tokens=1)
 
     metadata = BatchBuilder.from_scheduler_output(
-        SchedulerOutput(prefill_seq_ids=[30], decode_seq_ids=[31, 32]),
+        SchedulerOutput(
+            prefill_seq_ids=[30],
+            prefill_chunk_sizes=[2],
+            decode_seq_ids=[31, 32],
+        ),
         sequences,
         cache,
     )
@@ -186,7 +202,7 @@ def test_batch_builder_mixed() -> None:
     assert metadata.seq_ids == [30, 31, 32]
     assert metadata.input_token_ids == [7, 8, 3, 4]
     assert metadata.seq_lengths == [2, 1, 1]
-    assert metadata.context_lengths == [0, 3, 1]
+    assert metadata.context_lengths == [0, 2, 0]
     assert metadata.is_prefill == [True, False, False]
     assert metadata.token_offsets == [0, 2, 3, 4]
 

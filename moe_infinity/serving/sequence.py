@@ -24,6 +24,7 @@ class SamplingParams:
     max_tokens: int = 256
     stop: list[str] = field(default_factory=list)
     repetition_penalty: float = 1.0
+    ignore_eos: bool = False
 
     def __post_init__(self) -> None:
         self.stop = list(self.stop)

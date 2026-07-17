@@ -28,6 +28,8 @@ class Scheduler:
         kv_cache: PagedKVCache,
         max_batch_size: int = 32,
         max_tokens_per_step: int = 2048,
+        scheduling_mode: str = "plain",
+        prefill_chunk_size: int = 1024,
     ) -> None:
         if max_batch_size <= 0:
             raise ValueError(
@@ -37,10 +39,21 @@ class Scheduler:
             raise ValueError(
                 f"max_tokens_per_step must be > 0, got {max_tokens_per_step}"
             )
+        if scheduling_mode not in ("plain", "chunked", "phase_exclusive"):
+            raise ValueError(
+                f"scheduling_mode must be one of 'plain', 'chunked', "
+                f"'phase_exclusive', got {scheduling_mode!r}"
+            )
+        if prefill_chunk_size <= 0:
+            raise ValueError(
+                f"prefill_chunk_size must be > 0, got {prefill_chunk_size}"
+            )
 
         self.kv_cache = kv_cache
         self.max_batch_size = max_batch_size
         self.max_tokens_per_step = max_tokens_per_step
+        self.scheduling_mode = scheduling_mode
+        self.prefill_chunk_size = prefill_chunk_size
 
         self._waiting: deque[SequenceGroup] = deque()
         self._running: deque[SequenceGroup] = deque()
@@ -49,6 +62,7 @@ class Scheduler:
         self._sequence_map: dict[int, SequenceData] = {}
         self._request_map: dict[str, SequenceGroup] = {}
         self._cp_kv_manager: Optional[CPAwareKVManager] = None
+        self._active_chunk_group: Optional[SequenceGroup] = None
 
     def set_cp_kv_manager(self, manager: CPAwareKVManager) -> None:
         self._cp_kv_manager = manager
@@ -74,10 +88,6 @@ class Scheduler:
     def schedule(self) -> SchedulerOutput:
         output = SchedulerOutput()
         swapped_snapshot = list(self._swapped)
-
-        scheduled_seqs = 0
-        scheduled_tokens = 0
-
         self._recover_swapped_groups(swapped_snapshot)
 
         if self._cp_kv_manager is not None and len(self._waiting) > 1:
@@ -94,7 +104,33 @@ class Scheduler:
             scored_waiting.sort(key=lambda x: x[0], reverse=True)
             self._waiting = deque(group for _, group in scored_waiting)
 
+        if self.scheduling_mode == "chunked":
+            scheduled_seqs, scheduled_tokens = self._admit_chunked_prefill(
+                output
+            )
+        else:
+            scheduled_seqs, scheduled_tokens = self._admit_whole_prefill(
+                output
+            )
+            if (
+                self.scheduling_mode == "phase_exclusive"
+                and output.prefill_seq_ids
+            ):
+                return output
+
+        self._schedule_decodes(output, scheduled_seqs, scheduled_tokens)
+        return output
+
+    def _admit_whole_prefill(self, output: SchedulerOutput) -> tuple[int, int]:
+        """Admit at most one whole-prompt prefill group (FCFS head-of-queue).
+
+        Shared by "plain" and "phase_exclusive" modes; only their handling of
+        the returned output (whether decodes run in the same step) differs.
+        """
+        scheduled_seqs = 0
+        scheduled_tokens = 0
         waiting_blocked = False
+
         while self._waiting and not waiting_blocked:
             next_group = self._waiting[0]
             next_seqs = [
@@ -143,27 +179,133 @@ class Scheduler:
                     num_tokens=sequence.prompt_length,
                 )
                 sequence.set_status(SequenceStatus.PREFILL)
+                chunk = self._num_prefill_tokens(sequence)
                 output.prefill_seq_ids.append(sequence.seq_id)
+                output.prefill_chunk_sizes.append(chunk)
 
             scheduled_seqs += len(next_seqs)
             scheduled_tokens += prefill_tokens
             output.num_prefill_tokens += prefill_tokens
 
+            # Admit at most one prefill sequence-group per step: keeps the
+            # three scheduling modes structurally comparable and avoids
+            # packing multiple ragged prefills into one padded batch row.
+            break
+
+        return scheduled_seqs, scheduled_tokens
+
+    def _admit_chunked_prefill(
+        self, output: SchedulerOutput
+    ) -> tuple[int, int]:
+        target = self._active_chunk_group
+        if target is None:
+            while self._waiting:
+                candidate = self._waiting[0]
+                candidate_seqs = [
+                    sequence
+                    for sequence in candidate.sequences
+                    if sequence.status is SequenceStatus.WAITING
+                ]
+                if not candidate_seqs:
+                    _ = self._waiting.popleft()
+                    continue
+                target = candidate
+                break
+
+        if target is None:
+            return 0, 0
+
+        next_seqs = [
+            sequence
+            for sequence in target.sequences
+            if sequence.status
+            in (SequenceStatus.WAITING, SequenceStatus.PREFILL)
+        ]
+        if not next_seqs:
+            if target is self._active_chunk_group:
+                self._active_chunk_group = None
+            return 0, 0
+
+        num_seqs = len(next_seqs)
+        prompt_length = next_seqs[0].prompt_length
+        num_computed = next_seqs[0].num_computed_tokens
+        remaining = prompt_length - num_computed
+        if remaining <= 0:
+            return 0, 0
+
+        # Reserve budget for in-flight decodes first (vLLM-style decode
+        # priority), then let the head-of-queue prefill use what's left.
+        decode_candidate_count = sum(
+            1
+            for group in self._running
+            for sequence in group.sequences
+            if sequence.status is SequenceStatus.DECODE
+        )
+        seq_budget = self.max_batch_size - decode_candidate_count
+        token_budget = self.max_tokens_per_step - decode_candidate_count
+        if seq_budget < num_seqs or token_budget <= 0:
+            return 0, 0
+
+        is_first_chunk = num_computed == 0
+        if is_first_chunk:
+            required_blocks = sum(
+                self._required_blocks(sequence) for sequence in next_seqs
+            )
+            if self.kv_cache.block_allocator.num_free_blocks < required_blocks:
+                preempted_seq_ids = self._preempt_oldest_running_group()
+                if preempted_seq_ids:
+                    output.preempted_seq_ids.extend(preempted_seq_ids)
+                if (
+                    self.kv_cache.block_allocator.num_free_blocks
+                    < required_blocks
+                ):
+                    return 0, 0
+
+        chunk = min(remaining, self.prefill_chunk_size, token_budget)
+        if chunk <= 0:
+            return 0, 0
+
+        if is_first_chunk:
+            for sequence in next_seqs:
+                self.kv_cache.allocate_sequence(
+                    sequence.seq_id,
+                    num_tokens=sequence.prompt_length,
+                )
+                sequence.set_status(SequenceStatus.PREFILL)
+            if target in self._waiting:
+                _ = self._waiting.popleft()
+                self._running.append(target)
+            self._active_chunk_group = target
+
+        for sequence in next_seqs:
+            output.prefill_seq_ids.append(sequence.seq_id)
+            output.prefill_chunk_sizes.append(chunk)
+        output.num_prefill_tokens += chunk * num_seqs
+
+        if num_computed + chunk >= prompt_length:
+            self._active_chunk_group = None
+
+        return num_seqs, chunk * num_seqs
+
+    def _schedule_decodes(
+        self,
+        output: SchedulerOutput,
+        scheduled_seqs: int,
+        scheduled_tokens: int,
+    ) -> None:
         for group in self._running:
             for sequence in group.sequences:
                 if sequence.status is not SequenceStatus.DECODE:
                     continue
                 if scheduled_seqs >= self.max_batch_size:
-                    return output
+                    return
                 if scheduled_tokens >= self.max_tokens_per_step:
-                    return output
+                    return
 
                 output.decode_seq_ids.append(sequence.seq_id)
                 output.num_decode_tokens += 1
                 scheduled_seqs += 1
                 scheduled_tokens += 1
-
-        return output
 
     def update_after_step(
         self,
@@ -230,6 +372,9 @@ class Scheduler:
             for queued in self._swapped
             if queued.request_id != request_id
         )
+
+        if self._active_chunk_group is group:
+            self._active_chunk_group = None
 
         self._drop_request_metadata(group)
         self._prune_finished_and_cancelled_requests()

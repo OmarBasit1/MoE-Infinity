@@ -225,6 +225,22 @@ class ModelRunner:
         )
         num_decode_tokens = batch.total_tokens - num_prefill_tokens
 
+        query_lens = None
+        if any(
+            is_prefill and context_len > 0
+            for is_prefill, context_len in zip(
+                batch.is_prefill, batch.context_lengths
+            )
+        ):
+            # A prefill row with nonzero context_len is a non-first chunk:
+            # it attends to more KV (context + new) than it contributes as
+            # queries (seq_len). Tell the attention backend the qo_len.
+            query_lens = torch.tensor(
+                batch.seq_lengths,
+                dtype=torch.int32,
+                device=self.device,
+            )
+
         return RuntimeAttentionMetadata(
             block_tables=block_tables,
             seq_lens=seq_lens,
@@ -233,6 +249,7 @@ class ModelRunner:
             num_decode_tokens=num_decode_tokens,
             slot_mapping=slot_mapping,
             is_prefill=bool(batch.is_prefill and all(batch.is_prefill)),
+            query_lens=query_lens,
         )
 
     @staticmethod
@@ -287,6 +304,8 @@ class ModelRunner:
         paged_class_names = {
             "DeepseekV2PagedAttention",
             "DeepseekV3PagedAttention",
+            "OlmoePagedAttention",
+            "Qwen3PagedAttention",
         }
         classes: list[type[Any]] = []
         seen: set[type[Any]] = set()

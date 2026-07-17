@@ -118,6 +118,12 @@ class ContinuousBatchingEngine:
             max_tokens_per_step=self._get_int_config(
                 "max_tokens_per_step", 2048
             ),
+            scheduling_mode=str(
+                self.config.get("scheduling_mode", "plain")
+            ),
+            prefill_chunk_size=self._get_int_config(
+                "prefill_chunk_size", 1024
+            ),
         )
         self.model_runner = ModelRunner(model, engine, device=self.device)
         self.sampler = Sampler()
@@ -199,6 +205,13 @@ class ContinuousBatchingEngine:
         )
         next_token_ids = sampler_output.token_ids
 
+        chunk_size_by_seq_id = dict(
+            zip(
+                scheduler_output.prefill_seq_ids,
+                scheduler_output.prefill_chunk_sizes,
+            )
+        )
+
         outputs: list[RequestOutput] = []
         completed_seq_ids: list[int] = []
         new_decode_seq_ids: list[int] = []
@@ -206,6 +219,15 @@ class ContinuousBatchingEngine:
 
         for index, seq_id in enumerate(batch.seq_ids):
             sequence = self._sequences[seq_id]
+
+            if batch.is_prefill[index]:
+                sequence.num_computed_tokens += chunk_size_by_seq_id[seq_id]
+                if sequence.num_computed_tokens < sequence.prompt_length:
+                    # Partial chunk: prompt not fully ingested yet, so this
+                    # step's sampled token is discarded and the sequence
+                    # stays PREFILL for the scheduler to re-chunk next step.
+                    continue
+
             request_id = self._sequence_to_request_id[seq_id]
             touched_request_ids.add(request_id)
             token_id = int(next_token_ids[index].item())
@@ -424,7 +446,11 @@ class ContinuousBatchingEngine:
         sequence: SequenceData,
         token_id: int,
     ) -> Optional[str]:
-        if self.eos_token_id is not None and token_id == self.eos_token_id:
+        if (
+            self.eos_token_id is not None
+            and token_id == self.eos_token_id
+            and not sequence.sampling_params.ignore_eos
+        ):
             return "stop"
         if (
             len(sequence.output_token_ids)

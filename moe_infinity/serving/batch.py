@@ -13,6 +13,7 @@ from .sequence import SamplingParams, SequenceData
 @dataclass
 class SchedulerOutput:
     prefill_seq_ids: list[int] = field(default_factory=list)
+    prefill_chunk_sizes: list[int] = field(default_factory=list)
     decode_seq_ids: list[int] = field(default_factory=list)
     preempted_seq_ids: list[int] = field(default_factory=list)
     num_prefill_tokens: int = 0
@@ -20,8 +21,13 @@ class SchedulerOutput:
 
     def __post_init__(self) -> None:
         self.prefill_seq_ids = list(self.prefill_seq_ids)
+        self.prefill_chunk_sizes = list(self.prefill_chunk_sizes)
         self.decode_seq_ids = list(self.decode_seq_ids)
         self.preempted_seq_ids = list(self.preempted_seq_ids)
+        if len(self.prefill_chunk_sizes) != len(self.prefill_seq_ids):
+            raise ValueError(
+                "prefill_chunk_sizes must have the same length as prefill_seq_ids"
+            )
 
 
 @dataclass
@@ -227,9 +233,13 @@ class BatchBuilder:
         block_tables: list[list[int]] = []
         sampling_params: list[SamplingParams] = []
 
-        for seq_id in scheduler_output.prefill_seq_ids:
+        for seq_id, chunk_size in zip(
+            scheduler_output.prefill_seq_ids,
+            scheduler_output.prefill_chunk_sizes,
+        ):
             sequence = sequences[seq_id]
-            tokens = sequence.prompt_token_ids[sequence.num_computed_tokens :]
+            start = sequence.num_computed_tokens
+            tokens = sequence.prompt_token_ids[start : start + chunk_size]
             input_token_ids.extend(tokens)
             seq_lengths.append(len(tokens))
             context_lengths.append(sequence.num_computed_tokens)
@@ -246,7 +256,13 @@ class BatchBuilder:
             )
             input_token_ids.extend(token)
             seq_lengths.append(len(token))
-            context_lengths.append(sequence.num_computed_tokens)
+            # num_computed_tokens already counts the token being fed this
+            # step (it was incremented retroactively by append_output_token
+            # after the step that produced it). Its own position — and the
+            # cache slot its K/V gets written to — is one less, or every
+            # decode step after the first double-writes past the true
+            # sequence length and corrupts all subsequent attention.
+            context_lengths.append(sequence.num_computed_tokens - 1)
             is_prefill.append(False)
             block_tables.append(kv_cache.get_block_table(seq_id))
             sampling_params.append(sequence.sampling_params)

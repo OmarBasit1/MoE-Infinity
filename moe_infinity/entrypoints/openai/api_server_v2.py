@@ -143,6 +143,7 @@ _contextpilot_fallback_count: int = 0
 _contextpilot_last_fallback_count: int = 0
 
 _cp_logger = logging.getLogger("moe_infinity.contextpilot")
+_engine_logger = logging.getLogger("moe_infinity.engine_loop")
 _cp_middleware: Optional[Any] = None
 _eviction_sync: Optional[Any] = None
 _cp_reorder_latencies: collections.deque[float] = collections.deque(maxlen=100)
@@ -580,6 +581,7 @@ def _build_sampling_params(
     max_tokens: Optional[int],
     stop: Any,
     logprobs: Optional[int | bool] = None,
+    ignore_eos: Optional[bool] = False,
 ) -> SamplingParams:
     return SamplingParams(
         temperature=float(temperature) if temperature is not None else 1.0,
@@ -587,6 +589,7 @@ def _build_sampling_params(
         logprobs=int(logprobs) if logprobs else 0,
         max_tokens=cast(int, max_tokens),
         stop=_extract_stop_sequences(stop),
+        ignore_eos=bool(ignore_eos),
     )
 
 
@@ -864,6 +867,48 @@ def _next_stream_event(generator: Any) -> Optional[str]:
         return None
 
 
+async def _pump_stream_events(
+    stream: Any, raw_request: Request, request_id: str, runtime_engine: Any
+) -> Any:
+    """Yield raw events from a blocking generator, one next() call at a time.
+
+    asyncio.wait_for's timeout detaches from the awaited future but does not
+    stop the underlying OS thread spawned by asyncio.to_thread, since Python
+    threads can't be force-cancelled. Re-issuing a fresh to_thread(next, ...)
+    call on every timeout could therefore leave two threads calling
+    next(stream) on the same generator concurrently, raising "generator
+    already executing" and truncating the response. Reusing the same
+    pending future across iterations (shielded from the per-iteration
+    timeout) ensures next() is in flight at most once.
+    """
+    pending: Optional["asyncio.Future[Optional[str]]"] = None
+    try:
+        while True:
+            if await raw_request.is_disconnected():
+                runtime_engine.abort_request(request_id)
+                return
+            if pending is None:
+                pending = asyncio.ensure_future(
+                    asyncio.to_thread(_next_stream_event, stream)
+                )
+            try:
+                event = await asyncio.wait_for(
+                    asyncio.shield(pending), timeout=0.1
+                )
+            except asyncio.TimeoutError:
+                continue
+
+            pending = None
+            if event is None:
+                return
+            yield event
+            if event == "data: [DONE]\n\n":
+                return
+    finally:
+        if pending is not None:
+            pending.cancel()
+
+
 def _model_to_json(model: object, *, exclude_none: bool = False) -> str:
     model_dump_json_fn = getattr(model, "model_dump_json", None)
     if callable(model_dump_json_fn):
@@ -914,20 +959,9 @@ async def _completion_event_generator(
     raw_request: Request,
 ) -> Any:
     runtime_engine, _ = _ensure_runtime_ready()
-    while True:
-        if await raw_request.is_disconnected():
-            runtime_engine.abort_request(request_id)
-            return
-        try:
-            event = await asyncio.wait_for(
-                asyncio.to_thread(_next_stream_event, stream),
-                timeout=0.1,
-            )
-        except asyncio.TimeoutError:
-            continue
-
-        if event is None:
-            return
+    async for event in _pump_stream_events(
+        stream, raw_request, request_id, runtime_engine
+    ):
         if event == "data: [DONE]\n\n":
             yield event
             return
@@ -958,23 +992,10 @@ async def _chat_event_generator(
     *, request_id: str, stream: Any, raw_request: Request
 ) -> Any:
     runtime_engine, _ = _ensure_runtime_ready()
-    while True:
-        if await raw_request.is_disconnected():
-            runtime_engine.abort_request(request_id)
-            return
-        try:
-            event = await asyncio.wait_for(
-                asyncio.to_thread(_next_stream_event, stream),
-                timeout=0.1,
-            )
-        except asyncio.TimeoutError:
-            continue
-
-        if event is None:
-            return
+    async for event in _pump_stream_events(
+        stream, raw_request, request_id, runtime_engine
+    ):
         yield event
-        if event == "data: [DONE]\n\n":
-            return
 
 
 async def _engine_loop() -> None:
@@ -989,7 +1010,18 @@ async def _engine_loop() -> None:
         if engine.has_pending_requests():
             if _decode_watchdog is not None:
                 _decode_watchdog.activate()
-            _ = engine.step()
+            try:
+                _ = engine.step()
+            except Exception:
+                # An unhandled step() exception otherwise kills this task
+                # silently: no traceback is printed (nothing awaits
+                # _engine_task or checks its exception), and every future
+                # request just hangs forever with no indication why.
+                _engine_logger.exception(
+                    "engine.step() raised; the engine loop is now dead and "
+                    "all future requests will hang without this log line"
+                )
+                raise
             if _decode_watchdog is not None:
                 _decode_watchdog.feed()
             await asyncio.sleep(0)
@@ -1060,6 +1092,18 @@ async def _initialize_model() -> None:
         moe_config = {
             "offload_path": os.path.join(args.offload_dir, args.model),
             "device_memory_ratio": args.device_memory_ratio,
+            "prefetch": bool(getattr(args, "prefetch", False)),
+            "speculative_prefetch": bool(
+                getattr(args, "speculative_prefetch", False)
+            ),
+            "speculative_prefetch_overlap": bool(
+                getattr(args, "speculative_prefetch_overlap", False)
+            ),
+            "num_threads": getattr(args, "num_threads", 4),
+            "host_memory_ratio": getattr(args, "host_memory_ratio", 0.9),
+            "kv_cache_memory_ratio": getattr(
+                args, "kv_cache_memory_ratio", 0.0
+            ),
         }
         if args.enable_prefix_caching:
             moe_config["enable_prefix_caching"] = True
@@ -1070,7 +1114,35 @@ async def _initialize_model() -> None:
             raise RuntimeError("MoE is unavailable in this environment")
 
         moe_model = moe_ctor(args.model, moe_config)
-        engine_config = _build_engine_config(args=args, model=moe_model.model)
+
+        native_kv_cache_manager = getattr(
+            moe_model, "_native_kv_cache_manager", None
+        )
+        num_kv_blocks = getattr(
+            native_kv_cache_manager, "num_gpu_blocks", None
+        )
+        native_attention_backend = getattr(
+            moe_model, "_native_attention_backend", None
+        )
+        if (
+            native_attention_backend is not None
+            and not getattr(native_attention_backend, "_use_flashinfer", False)
+            and not os.environ.get("MOE_DEBUG_DISABLE_FLASHINFER")
+        ):
+            # A native attention backend was constructed but FlashInfer isn't
+            # active on it: chunked prefill needs FlashInfer's ragged qo/kv
+            # attention, so this is a real misconfiguration, not just a
+            # backend-less test double (native_attention_backend is None) or
+            # a non-native-engine deployment (no backend by design).
+            raise RuntimeError(
+                "FlashInfer paged-attention backend is required for this "
+                "experiment (chunked prefill needs ragged qo/kv attention) "
+                "but is not active; install flashinfer-python and retry."
+            )
+
+        engine_config = _build_engine_config(
+            args=args, model=moe_model.model, num_kv_blocks=num_kv_blocks
+        )
 
         initialized_engine = ContinuousBatchingEngine(
             model=moe_model.model,
@@ -1100,6 +1172,14 @@ async def _initialize_model() -> None:
     _health_state.set_healthy()
 
 
+def _log_model_init_result(task: "asyncio.Task[None]") -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        _engine_logger.error("Model initialization failed", exc_info=exc)
+
+
 @app.on_event("startup")
 async def startup_event() -> None:
     global _model_init_task
@@ -1114,6 +1194,9 @@ async def startup_event() -> None:
     if _startup_args is not None and engine is None:
         if _model_init_task is None or _model_init_task.done():
             _model_init_task = asyncio.create_task(_initialize_model())
+            # Without this, an exception in _initialize_model dies silently
+            # inside the task and the server sits at 503 forever.
+            _model_init_task.add_done_callback(_log_model_init_result)
         return
 
     _ensure_engine_loop_running()
@@ -1366,6 +1449,7 @@ async def completion(request: CompletionRequest, raw_request: Request):
         max_tokens=request.max_tokens,
         stop=request.stop,
         logprobs=request.logprobs,
+        ignore_eos=request.ignore_eos,
     )
 
     if request.stream:
@@ -1564,6 +1648,7 @@ async def chat_completion(request: ChatCompletionRequest, raw_request: Request):
         max_tokens=request.max_tokens,
         stop=request.stop,
         logprobs=request.top_logprobs if request.logprobs else request.logprobs,
+        ignore_eos=request.ignore_eos,
     )
     processed_messages = _process_chat_messages_with_contextpilot(
         request.messages,
@@ -1753,7 +1838,9 @@ def _resolve_dtype(model: object) -> str:
 
 
 def _build_engine_config(
-    args: argparse.Namespace, model: object
+    args: argparse.Namespace,
+    model: object,
+    num_kv_blocks: Optional[int] = None,
 ) -> dict[str, object]:
     model_config = getattr(model, "config", None)
     if model_config is None:
@@ -1816,7 +1903,9 @@ def _build_engine_config(
         "device_memory_ratio": args.device_memory_ratio,
         "kv_cache_ratio": args.kv_cache_ratio,
         "max_batch_size": args.max_batch_size,
-        "max_tokens_per_step": 2048,
+        "max_tokens_per_step": getattr(args, "max_tokens_per_step", 2048),
+        "scheduling_mode": getattr(args, "scheduling_mode", "plain"),
+        "prefill_chunk_size": getattr(args, "prefill_chunk_size", 1024),
         "max_seq_length": max_seq_length or 4096,
         "block_size": 16,
         "num_layers": num_layers,
@@ -1828,6 +1917,8 @@ def _build_engine_config(
         config["eos_token_id"] = eos_token_id
     if args.enable_prefix_caching:
         config["enable_prefix_caching"] = True
+    if num_kv_blocks is not None:
+        config["num_kv_blocks"] = int(num_kv_blocks)
     return config
 
 
@@ -1842,6 +1933,43 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device-memory-ratio", type=float, default=0.75)
     parser.add_argument("--kv-cache-ratio", type=float, default=0.25)
     parser.add_argument("--max-batch-size", type=int, default=32)
+    parser.add_argument(
+        "--prefetch",
+        action="store_true",
+        help="Enable expert prefetching",
+    )
+    parser.add_argument(
+        "--speculative-prefetch",
+        action="store_true",
+        help="Enable router-logit speculative expert prefetching",
+    )
+    parser.add_argument(
+        "--speculative-prefetch-overlap",
+        action="store_true",
+        help="Fire speculative prefetch before the layer-L barrier (IBP)",
+    )
+    parser.add_argument("--num-threads", type=int, default=4)
+    parser.add_argument("--host-memory-ratio", type=float, default=0.9)
+    parser.add_argument("--kv-cache-memory-ratio", type=float, default=0.0)
+    parser.add_argument(
+        "--max-tokens-per-step",
+        type=int,
+        default=2048,
+        help="Scheduler token budget per engine step",
+    )
+    parser.add_argument(
+        "--scheduling-mode",
+        type=str,
+        choices=["plain", "chunked", "phase_exclusive"],
+        default="plain",
+        help="Prefill scheduling policy",
+    )
+    parser.add_argument(
+        "--prefill-chunk-size",
+        type=int,
+        default=1024,
+        help="Max prefill tokens admitted per step in chunked mode",
+    )
     parser.add_argument("--api-key", type=str, default=None)
     parser.add_argument("--rate-limit", type=int, default=0)
     parser.add_argument("--max-waiting-requests", type=int, default=0)
@@ -1880,6 +2008,35 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
+    import faulthandler
+    import signal
+    import sys
+
+    def _dump_diagnostics(signum: int, frame: object) -> None:
+        faulthandler.dump_traceback(all_threads=True)
+        try:
+            for task in asyncio.all_tasks():
+                print(f"TASK: {task!r}", file=sys.stderr)
+                task.print_stack(file=sys.stderr)
+        except RuntimeError as exc:
+            print(f"failed to dump asyncio tasks: {exc}", file=sys.stderr)
+        print(f"_engine_task = {_engine_task!r}", file=sys.stderr)
+        if _engine_task is not None and _engine_task.done():
+            exc = _engine_task.exception()
+            print(f"_engine_task exception: {exc!r}", file=sys.stderr)
+            if exc is not None:
+                import traceback
+
+                traceback.print_exception(
+                    type(exc), exc, exc.__traceback__, file=sys.stderr
+                )
+
+    # `kill -USR1 <pid>` dumps every thread's Python stack plus every asyncio
+    # task's suspended coroutine stack to stderr — a ptrace-free way to
+    # diagnose a hung server during long unattended runs (faulthandler alone
+    # can't see a coroutine suspended mid-await; it isn't a separate thread).
+    signal.signal(signal.SIGUSR1, _dump_diagnostics)
+
     args = parse_args()
     _max_waiting_requests = max(0, int(args.max_waiting_requests))
     _max_n = max(1, int(args.max_n))

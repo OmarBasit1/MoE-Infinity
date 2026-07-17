@@ -43,6 +43,7 @@ from moe_infinity.distributed import DistributedExpertExecutor
 from moe_infinity.memory import ExpertPredictor, ExpertPrefetcher, ExpertTracer
 from moe_infinity.models import (
     Qwen3MoEBlock,
+    OlmoePagedAttention,
     Qwen3PagedAttention,
     SyncDbrxFFNBlock,
     SyncDeepseekV2MoEBlock,
@@ -449,6 +450,29 @@ class OffloadEngine(object):
         transformers.models.olmoe.modeling_olmoe.OlmoeSparseMoeBlock = (
             SyncOlmoeMoEBlock
         )
+
+        transformers.models.olmoe.modeling_olmoe._old_olmoe_attention = (
+            transformers.models.olmoe.modeling_olmoe.OlmoeAttention
+        )
+        transformers.models.olmoe.modeling_olmoe.OlmoeAttention = (
+            OlmoePagedAttention
+        )
+        # OlmoeDecoderLayer resolves its attention class through
+        # OLMOE_ATTENTION_CLASSES, a dict built once at module import time —
+        # it holds a direct reference to the original class, so reassigning
+        # the OlmoeAttention *name* above never reaches decoder layers.
+        # Patch every entry so paged attention is used regardless of which
+        # attn_implementation big_modeling.py requests (flash_attention_2
+        # when flash-attn is importable, eager otherwise).
+        transformers.models.olmoe.modeling_olmoe._old_olmoe_attention_classes = dict(
+            transformers.models.olmoe.modeling_olmoe.OLMOE_ATTENTION_CLASSES
+        )
+        for _olmoe_impl_key in (
+            transformers.models.olmoe.modeling_olmoe.OLMOE_ATTENTION_CLASSES
+        ):
+            transformers.models.olmoe.modeling_olmoe.OLMOE_ATTENTION_CLASSES[
+                _olmoe_impl_key
+            ] = OlmoePagedAttention
 
         transformers.models.jamba.modeling_jamba._old_jamba_moe = (
             transformers.models.jamba.modeling_jamba.JambaSparseMoeBlock
@@ -1465,6 +1489,21 @@ class OffloadEngine(object):
         transformers.models.olmoe.modeling_olmoe.OlmoeSparseMoeBlock = (
             transformers.models.olmoe.modeling_olmoe._old_olmoe_moe
         )
+
+        if hasattr(
+            transformers.models.olmoe.modeling_olmoe,
+            "_old_olmoe_attention",
+        ):
+            transformers.models.olmoe.modeling_olmoe.OlmoeAttention = (
+                transformers.models.olmoe.modeling_olmoe._old_olmoe_attention
+            )
+        if hasattr(
+            transformers.models.olmoe.modeling_olmoe,
+            "_old_olmoe_attention_classes",
+        ):
+            transformers.models.olmoe.modeling_olmoe.OLMOE_ATTENTION_CLASSES.update(
+                transformers.models.olmoe.modeling_olmoe._old_olmoe_attention_classes
+            )
 
         transformers.models.jamba.modeling_jamba.JambaSparseMoeBlock = (
             transformers.models.jamba.modeling_jamba._old_jamba_moe

@@ -152,6 +152,7 @@ class Qwen3PagedAttention(Qwen3MoeAttention):
             value_tokens,
             attention_metadata=attention_metadata,
             scale=cast(float, self.scaling),
+            layer_idx=int(self.layer_idx),
         )
 
         if attn_output_tokens is None or attn_output_tokens.ndim != 3:

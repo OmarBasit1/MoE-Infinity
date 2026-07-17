@@ -59,7 +59,9 @@ def test_parse_expert_type_new_models():
 
     for arch_prefix, expected_type in [
         ("DbrxForCausalLM", 4),
-        ("OlmoeForCausalLM", 4),
+        # OLMoE experts are named gate_proj/up_proj/down_proj, matching the
+        # DeepSeek (type 5) slot layout, not Mixtral's w1/w2/w3 (type 4).
+        ("OlmoeForCausalLM", 5),
         ("JambaForCausalLM", 4),
     ]:
         config = SimpleNamespace(architectures=[arch_prefix])

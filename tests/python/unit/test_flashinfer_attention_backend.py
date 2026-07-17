@@ -107,7 +107,7 @@ def test_flashinfer_kv_cache_layout_nhd_with_mocked_module(
         device=torch.device("cpu"),
     )
     assert backend._fi_kv_cache is not None
-    assert backend._fi_kv_cache.shape == (10, 2, 4, 2, 8)
+    assert backend._fi_kv_cache.shape == (1, 10, 2, 4, 2, 8)
 
 
 def test_flashinfer_prefill_metadata_is_int32_with_mocked_module(
@@ -194,10 +194,10 @@ def test_write_kv_flashinfer_writes_expected_layout(
         block_id = slot // backend.spec.block_size
         token_offset = slot % backend.spec.block_size
         torch.testing.assert_close(
-            backend._fi_kv_cache[block_id, 0, token_offset], key[i]
+            backend._fi_kv_cache[0, block_id, 0, token_offset], key[i]
         )
         torch.testing.assert_close(
-            backend._fi_kv_cache[block_id, 1, token_offset], value[i]
+            backend._fi_kv_cache[0, block_id, 1, token_offset], value[i]
         )
 
 

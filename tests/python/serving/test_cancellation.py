@@ -232,11 +232,16 @@ def test_cancelled_request_not_in_step_output() -> None:
         sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
     )
 
+    # Scheduler admits at most one prefill sequence-group per step, so req-1
+    # (FCFS head-of-queue) is admitted and completes its first token here;
+    # req-2 is still WAITING.
     first_step = engine.step()
-    assert {output.request_id for output in first_step} == {"req-1", "req-2"}
+    assert {output.request_id for output in first_step} == {"req-1"}
 
     engine.abort_request("req-1")
 
+    # req-2 is admitted on this step (req-1 already left _waiting); the
+    # cancelled request must never reappear in a later step's output.
     future_step = engine.step()
     assert [output.request_id for output in future_step] == ["req-2"]
 
