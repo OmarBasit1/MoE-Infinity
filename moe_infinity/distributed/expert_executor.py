@@ -169,7 +169,13 @@ class DistributedExpertExecutor:
             prefetcher, layer_id, expert_list, router_logits = pending
             self._pending_prefetch = None
             if prefetcher is not None:
-                prefetcher.correct_prefetch(layer_id + 1, expert_list)
+                # expert_list is layer_id's own actual selected experts (from
+                # the dispatch_local(layer_id, ...) call just completed), so
+                # the correction must target layer_id, not layer_id + 1 — a
+                # mismatch here mistags "missed" experts as belonging to the
+                # next layer, prefetching the wrong layer's expert-node
+                # identity and racing with that layer's own on-demand dispatch.
+                prefetcher.correct_prefetch(layer_id, expert_list)
             if router_logits is not None:
                 self.trigger_speculative_prefetch(layer_id, router_logits)
 
