@@ -14,6 +14,7 @@ import os
 import sys
 import time
 
+import pytest
 import torch
 
 
@@ -29,6 +30,16 @@ def get_gpu_memory_reserved(device_id):
     return torch.cuda.memory_reserved(device_id)
 
 
+@pytest.mark.skipif(
+    os.environ.get("MOE_RUN_LIVE_MULTI_GPU_TEST") != "1",
+    reason=(
+        "downloads the full ~174GB mistralai/Mixtral-8x7B-Instruct-v0.1 "
+        "checkpoint to the HF cache and requires >=2 GPUs; a plain "
+        "'pytest tests/python/' sweep on any 2-GPU box silently triggers "
+        "this. Opt in with MOE_RUN_LIVE_MULTI_GPU_TEST=1 (see module "
+        "docstring for the intended Docker invocation)."
+    ),
+)
 def test_multi_gpu_expert_distribution():
     num_gpus = torch.cuda.device_count()
     if num_gpus < 2:
