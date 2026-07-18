@@ -170,6 +170,12 @@ class ExpertDispatcher : public base::noncopyable {
   torch::Tensor router_mask_;
   torch::Tensor router_weight_;
 
+  // Recorded on the caller's stream at the end of SetInputs; exec streams
+  // wait on it before touching hidden_states_ / final_hidden_states_ so the
+  // caller-stream production of the inputs and the zero-init of the output
+  // are ordered-before the (non-blocking) exec-stream accumulation.
+  cudaEvent_t input_ready_event_ = nullptr;
+
   std::vector<int64_t> cache_sizes_;
   std::vector<std::unordered_set<uint64_t>> cached_experts_;
 

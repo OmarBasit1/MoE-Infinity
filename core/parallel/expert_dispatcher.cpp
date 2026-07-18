@@ -127,10 +127,22 @@ void ExpertDispatcher::Enqueue(CallArgs& args) {
   auto expert_node = experts_[expert_idx][layer_idx];
 
   {
+    // The prefetcher transitions exec_state and is_prefetching as two
+    // separate stores (task_scheduler.cpp SetNodeDevice), so there are
+    // benign sub-millisecond windows where our CAS fails on FETCHING but
+    // is_prefetching already reads false. That transient must be retried,
+    // not treated as fatal. Retry with a short sleep (not a busy 100%-CPU
+    // yield spin) for a bounded window; if the node is still non-IDLE
+    // after that, route it through the prefetch-wait path so a fetch
+    // thread waits on it (sleeping, off the engine thread) rather than
+    // hanging the engine loop or crashing the server.
+    constexpr int kMaxCasRetries = 2000;  // ~2000 * 5us = ~10ms transient window
     auto expected = NodeExecState::IDLE;
-    if (!expert_node->node->exec_state.compare_exchange_strong(
-            expected, NodeExecState::FETCHING, std::memory_order_acq_rel)) {
-      if (expert_node->node->is_prefetching.load(std::memory_order_acquire)) {
+    int retries = 0;
+    while (!expert_node->node->exec_state.compare_exchange_strong(
+        expected, NodeExecState::FETCHING, std::memory_order_acq_rel)) {
+      if (expert_node->node->is_prefetching.load(std::memory_order_acquire) ||
+          ++retries > kMaxCasRetries) {
         expert_node->node->pending_dispatches.fetch_add(
             1, std::memory_order_acq_rel);
         args.wait_for_prefetch = true;
@@ -138,10 +150,8 @@ void ExpertDispatcher::Enqueue(CallArgs& args) {
         input_queue_[args.gpu_id].Push(args);
         return;
       }
-      DLOG_FATAL(
-          "ExpertDispatcher::Enqueue: exec_state CAS failed (expert_idx ",
-          expert_idx, " layer_idx ", layer_idx, " node ",
-          expert_node->node->str(), " state=", static_cast<int>(expected), ")");
+      expected = NodeExecState::IDLE;
+      std::this_thread::sleep_for(std::chrono::microseconds(5));
     }
   }
   expert_node->node->last_access_time = MCIROSECONDS_SINCE_EPOCH;
@@ -490,6 +500,12 @@ void ExpertDispatcher::GPUExecFunc(int gpu_id, int thread_idx) {
       continue;
     }
 
+    // Order this stream after the caller-stream production of hidden_states_
+    // and the zero-init of final_hidden_states_ (recorded in SetInputs).
+    if (input_ready_event_ != nullptr) {
+      cudaStreamWaitEvent(stream, input_ready_event_, 0);
+    }
+
     if (args.transfer_event != nullptr) {
       cudaStreamWaitEvent(stream, args.transfer_event, 0);
       kCudaEventPool->Release(args.transfer_event);
@@ -612,9 +628,27 @@ torch::Tensor ExpertDispatcher::WaitHiddenStates() {
 #ifndef NVTX_DISABLE
   nvtx3::scoped_range r("expert_wait_barrier");
 #endif
-  std::unique_lock<std::mutex> lock(pending_mutex_);
-  pending_cv_.wait(lock, [&] { return pending_.load() == 0; });
-  num_enqueued_.store(0);
+  {
+    std::unique_lock<std::mutex> lock(pending_mutex_);
+    pending_cv_.wait(lock, [&] { return pending_.load() == 0; });
+    num_enqueued_.store(0);
+  }
+  // pending_ only tracks CPU-side completion of OutputFunc. The
+  // accumulation it performs (final_hidden_states_.add_/index_add_) is
+  // enqueued on the per-thread exec_streams_, which are created
+  // cudaStreamNonBlocking and therefore carry NO implicit dependency on
+  // the caller's (default) stream. Returning here without syncing lets the
+  // caller read final_hidden_states_ while accumulation kernels are still
+  // in flight -> partially-summed rows -> nan/inf downstream -> a
+  // device-side assert in the sampler's multinomial (default temperature).
+  // The window scales with the number of experts dispatched per layer, so
+  // large prefill chunks hit it readily while single-token decode rarely
+  // did. Barrier the exec streams so all accumulation has landed. (CUDA
+  // launch-blocking masks this bug entirely, which is why it only appeared
+  // under real concurrent load.)
+  for (auto& stream : exec_streams_) {
+    cudaStreamSynchronize(stream);
+  }
   return final_hidden_states_;
 }
 
@@ -628,4 +662,18 @@ void ExpertDispatcher::SetInputs(const torch::Tensor& hidden_states,
   router_mask_ = router_mask;
   router_weight_ = router_weight;  // this can be float32
   final_hidden_states_ = torch::zeros_like(hidden_states, options);
+
+  // hidden_states/router_* were just produced on the caller's stream, and
+  // final_hidden_states_'s zero-init above is enqueued there too. The exec
+  // streams are cudaStreamNonBlocking, so without an explicit dependency
+  // they may read hidden_states_ before it is materialized, or run
+  // index_add_ before the zero-init lands — either corrupts the MoE output
+  // (nan/inf -> multinomial device assert) under real concurrency while
+  // CUDA launch-blocking hides it. Record a marker on the caller's stream
+  // that GPUExecFunc waits on before doing any work.
+  if (input_ready_event_ == nullptr) {
+    cudaEventCreateWithFlags(&input_ready_event_, cudaEventDisableTiming);
+  }
+  cudaEventRecord(input_ready_event_,
+                  c10::cuda::getCurrentCUDAStream(device).stream());
 }
