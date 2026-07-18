@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from math import ceil
 from typing import Callable, Optional, Protocol, cast
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 from .batch import BatchBuilder, BatchMetadata, split_prefill_decode_batch
 from .kv_cache import PagedKVCache
@@ -130,6 +133,7 @@ class ContinuousBatchingEngine:
         self.batch_builder = BatchBuilder()
 
         self._next_seq_id = 0
+        self._kv_backing_checked = False
         self._sequences: dict[int, SequenceData] = {}
         self._sequence_to_request_id: dict[int, str] = {}
         self._request_to_seq_ids: dict[str, list[int]] = {}
@@ -180,6 +184,7 @@ class ContinuousBatchingEngine:
         self.scheduler.add_request(group)
 
     def step(self) -> list[RequestOutput]:
+        self._ensure_kv_backing_registered()
         scheduler_output = self.scheduler.schedule()
         if (
             not scheduler_output.prefill_seq_ids
@@ -288,6 +293,41 @@ class ContinuousBatchingEngine:
             _ = self._callbacks.pop(request_id, None)
 
         return outputs
+
+    def _ensure_kv_backing_registered(self) -> None:
+        """Point PagedKVCache's swap machinery at the real KV data.
+
+        The attention backend owns the tensor that attention actually
+        reads/writes (_fi_kv_cache); PagedKVCache only does block
+        accounting. Without this registration, swap-based preemption
+        saves/restores a private zeros tensor while the sequence's real
+        KV is overwritten by whoever reuses its blocks — silent garbage
+        attention after every preemption under KV pressure. Lazy because
+        the backend is constructed after this engine.
+        """
+        if self._kv_backing_checked:
+            return
+        backend = getattr(self.model_runner, "_get_attention_backend", None)
+        if not callable(backend):
+            return
+        backend_obj = backend()
+        if backend_obj is None:
+            # Backend not constructed yet; retry on a later step.
+            return
+        self._kv_backing_checked = True
+        fi_kv_cache = getattr(backend_obj, "_fi_kv_cache", None)
+        if not isinstance(fi_kv_cache, torch.Tensor):
+            # None (flashinfer inactive) or a test double; nothing to back.
+            return
+        try:
+            self.kv_cache.register_backing_kv_cache(fi_kv_cache)
+        except ValueError as exc:
+            logger.warning(
+                "cannot register attention backend KV tensor as swap "
+                "backing store (%s); preemption will corrupt preempted "
+                "sequences under KV pressure",
+                exc,
+            )
 
     def run_until_done(self) -> dict[str, list[int] | list[list[int]]]:
         while self.has_pending_requests():

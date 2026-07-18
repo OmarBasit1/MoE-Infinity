@@ -157,7 +157,8 @@ class PagedKVCache:
         init=False, default_factory=dict
     )
     _swapped_out_sequences: set[int] = field(init=False, default_factory=set)
-    _kv_cache: torch.Tensor = field(init=False)
+    _own_kv_cache: torch.Tensor | None = field(init=False, default=None)
+    _backing_kv_cache: torch.Tensor | None = field(init=False, default=None)
     _use_flashinfer: bool = field(init=False, default=False)
     _fi_workspace: torch.Tensor | None = field(init=False, default=None)
     _fi_prefill: _FlashinferPrefillWrapperLike | None = field(
@@ -182,18 +183,16 @@ class PagedKVCache:
             block_size=self.block_size,
             device=self.device,
         )
-        self._kv_cache = torch.zeros(
-            (
-                self.num_layers,
-                self.num_blocks,
-                2,
-                self.block_size,
-                self.num_heads,
-                self.head_dim,
-            ),
-            dtype=self.dtype,
-            device=self.device,
-        )
+        # KV data tensor is lazy: in production serving, the real KV bytes
+        # live in PagedAttentionBackend._fi_kv_cache (same block-id space),
+        # which the engine registers here via register_backing_kv_cache so
+        # swap_out/swap_in move real data. Eagerly allocating our own copy
+        # here would waste multiple GiB of GPU memory on a tensor nothing
+        # writes — and swap would silently save/restore zeros while the
+        # sequence's actual KV gets overwritten by whoever reuses its
+        # blocks (garbage attention after every preemption).
+        self._own_kv_cache = None
+        self._backing_kv_cache = None
 
         self._use_flashinfer = False
         self._fi_workspace = None
@@ -289,8 +288,58 @@ class PagedKVCache:
         block_table = self._require_sequence(seq_id)
         return block_table.get_block_ids()
 
+    def register_backing_kv_cache(self, kv_tensor: torch.Tensor) -> None:
+        """Register the attention backend's KV tensor as the data store.
+
+        The backend tensor must use the same (num_layers, num_blocks, 2,
+        block_size, num_heads, head_dim) layout and the same block-id
+        space as this allocator, so swap_out/swap_in operate on the bytes
+        attention actually reads.
+        """
+        expected = (
+            self.num_layers,
+            self.num_blocks,
+            2,
+            self.block_size,
+            self.num_heads,
+            self.head_dim,
+        )
+        shape = tuple(kv_tensor.shape)
+        # The backend may size its tensor from a different memory budget
+        # than this allocator; that's fine as long as it has at least
+        # num_blocks pages, since block ids from this allocator index the
+        # backend tensor 1:1 (the same ids flow through slot_mapping).
+        compatible = (
+            len(shape) == len(expected)
+            and shape[0] == expected[0]
+            and shape[1] >= expected[1]
+            and shape[2:] == expected[2:]
+        )
+        if not compatible:
+            raise ValueError(
+                f"backing kv cache shape {shape} is incompatible with "
+                f"allocator layout {expected} (dim 1 may exceed it; all "
+                f"other dims must match)"
+            )
+        self._backing_kv_cache = kv_tensor
+
     def get_kv_cache_tensors(self) -> torch.Tensor:
-        return self._kv_cache
+        if self._backing_kv_cache is not None:
+            return self._backing_kv_cache
+        if self._own_kv_cache is None:
+            self._own_kv_cache = torch.zeros(
+                (
+                    self.num_layers,
+                    self.num_blocks,
+                    2,
+                    self.block_size,
+                    self.num_heads,
+                    self.head_dim,
+                ),
+                dtype=self.dtype,
+                device=self.device,
+            )
+        return self._own_kv_cache
 
     def swap_out(self, seq_id: int) -> None:
         block_table = self._require_sequence(seq_id)
@@ -300,8 +349,9 @@ class PagedKVCache:
         self._swapped_num_tokens[seq_id] = block_table.num_computed_tokens()
         block_ids = block_table.get_block_ids()
         if block_ids:
+            kv_cache = self.get_kv_cache_tensors()
             self._swapped_cpu_buffers[seq_id] = (
-                self._kv_cache[:, block_ids, ...].detach().to("cpu").clone()
+                kv_cache[:, block_ids, ...].detach().to("cpu").clone()
             )
         self._swapped_out_sequences.add(seq_id)
 
@@ -325,9 +375,10 @@ class PagedKVCache:
 
             block_ids = block_table.get_block_ids()
             if block_ids:
-                self._kv_cache[:, block_ids, ...] = cpu_buffer.to(
-                    device=self._kv_cache.device,
-                    dtype=self._kv_cache.dtype,
+                kv_cache = self.get_kv_cache_tensors()
+                kv_cache[:, block_ids, ...] = cpu_buffer.to(
+                    device=kv_cache.device,
+                    dtype=kv_cache.dtype,
                 )
 
         self._swapped_out_sequences.discard(seq_id)
@@ -343,8 +394,9 @@ class PagedKVCache:
     ) -> torch.Tensor:
         # Use FlashInfer paged attention if available, else fall back to torch SDPA.
         if self._flashinfer_enabled():
-            layer_kv_cache = self._kv_cache[layer_idx]
-            query_src = query.to(self.device, dtype=self._kv_cache.dtype)
+            kv_cache = self.get_kv_cache_tensors()
+            layer_kv_cache = kv_cache[layer_idx]
+            query_src = query.to(self.device, dtype=kv_cache.dtype)
             query_tokens = int(query_src.shape[-2])
             kv_tokens = int(key.shape[-2])
             num_qo_heads = int(query_src.shape[-3])

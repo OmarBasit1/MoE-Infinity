@@ -127,12 +127,12 @@ def test_compute_attention_uses_flashinfer_when_available(
 
     assert cache._fi_prefill.run_args is not None
     assert cache._fi_decode.run_args is not None
-    assert cache._fi_prefill.run_args[1].shape == cache._kv_cache[1].shape
-    assert cache._fi_decode.run_args[1].shape == cache._kv_cache[1].shape
+    assert cache._fi_prefill.run_args[1].shape == cache.get_kv_cache_tensors()[1].shape
+    assert cache._fi_decode.run_args[1].shape == cache.get_kv_cache_tensors()[1].shape
     torch.testing.assert_close(
-        cache._fi_prefill.run_args[1], cache._kv_cache[1]
+        cache._fi_prefill.run_args[1], cache.get_kv_cache_tensors()[1]
     )
-    torch.testing.assert_close(cache._fi_decode.run_args[1], cache._kv_cache[1])
+    torch.testing.assert_close(cache._fi_decode.run_args[1], cache.get_kv_cache_tensors()[1])
 
 
 def test_compute_attention_falls_back_without_flashinfer(
@@ -183,5 +183,5 @@ def test_kv_cache_tensor_layout_compatible_with_flashinfer() -> None:
         device=torch.device("cpu"),
     )
 
-    assert cache._kv_cache.shape == (3, 8, 2, 16, 4, 32)
-    assert cache._kv_cache[0].shape == (8, 2, 16, 4, 32)
+    assert cache.get_kv_cache_tensors().shape == (3, 8, 2, 16, 4, 32)
+    assert cache.get_kv_cache_tensors()[0].shape == (8, 2, 16, 4, 32)
