@@ -9,7 +9,12 @@
 #include "utils/logger.h"
 #include "kernel/fused_moe_mlp.h"
 
-static const int64_t kMaxTokens = 256;
+// Staging-buffer row capacity per MoEMLP instance. Instances exist per
+// (device x dispatcher thread), not per expert (see ExpertDispatcher's
+// modules_), so raising this is cheap: ~13MB per instance at 1024 rows
+// for Qwen3-30B shapes. Batches larger than this are handled by the
+// slice loop in forward(), so this is a performance knob, not a limit.
+static const int64_t kMaxTokens = 1024;
 
 void ExpertNode::SetTensorsFromBlob(const torch::Device& device) {
   auto expert_type = static_cast<ExpertType>(this->expert_type);
@@ -92,37 +97,6 @@ void MoEMLP::SetTensorsFromIds(const std::vector<std::uint32_t>& tensor_ids) {
     param_init_ = true;
   }
 
-  if (!param_init_) {
-    // Allocate computation buffers (input, output, intermediates) once.
-    // These are reused across expert invocations.
-    auto allocator = c10::DeviceCachingAllocator::get(device);
-
-    // MLP tensor shape: weight is [intermediate, hidden], so
-    //   hdim = tensor_shapes[0][1], idim = tensor_shapes[0][0]
-    int64_t hdim = tensor_shapes[0][1];
-    int64_t idim = tensor_shapes[0][0];
-
-    std::vector<std::vector<int64_t>> data_shapes;
-    data_shapes.push_back({kMaxTokens, hdim});  // input buffer
-    data_shapes.push_back({kMaxTokens, hdim});  // output buffer
-
-    for (size_t i = 0; i < tensor_shapes.size(); i++) {
-      data_shapes.push_back({kMaxTokens, idim});  // intermediate buffers
-    }
-
-    for (size_t i = 0; i < data_shapes.size(); i++) {
-      auto data_shape = data_shapes[i];
-      auto data_size = torch_shape_size(data_shape, dtype_);
-      void* buffer_ptr = allocator->allocate(data_size);
-      buffer_[i].set_data(torch::from_blob(buffer_ptr, data_shape,
-                                           DoNothingDeleter<void>{}, options));
-      DLOG_TRACE("MoEMLP::SetTensorsFromIds: buffer_ tensor", i, "data_shape",
-                 data_shape, "data_size", data_size, "device",
-                 buffer_[i].device().str());
-    }
-    param_init_ = true;
-  }
-
   assert(param_init_ == true);
   assert(param_set_ == false);
   param_set_ = true;
@@ -139,54 +113,62 @@ torch::Tensor MoEMLP::forward(torch::Tensor hidden_states,
   int64_t batch_size = hidden_states.size(0);
   int64_t hdim = hidden_states.size(1);
 
-  DLOG_FATAL_IF(batch_size > kMaxTokens || batch_size <= 0,
-                "batch_size should be (0,", kMaxTokens, "] , but got",
+  DLOG_FATAL_IF(batch_size <= 0, "batch_size should be > 0, but got",
                 batch_size);
 
-  // Use async copy with the provided execution stream
-  cudaMemcpyAsync(input_.data_ptr(), hidden_states.data_ptr(),
-                  hidden_states.numel() * hidden_states.element_size(),
-                  cudaMemcpyDeviceToDevice, stream);
-
-  // Dynamically reshape buffers to match actual batch_size, avoiding
-  // computation on padded rows. The underlying memory is unchanged.
-  for (auto& buffer : buffer_) {
-    auto shape_vec = buffer.sizes().vec();
-    if (shape_vec.size() != 2) continue;
-    int64_t row = buffer.size(0);
-    int64_t col = buffer.size(1);
-    auto dtype = buffer.dtype();
-
-    if (row == kMaxTokens) {
+  // Dynamically reshape all 2-D staging buffers to the given row count,
+  // avoiding computation on padded rows. Underlying memory is unchanged.
+  auto reshape_rows = [](std::vector<torch::Tensor>& buffers, int64_t rows) {
+    for (auto& buffer : buffers) {
+      if (buffer.sizes().vec().size() != 2) continue;
+      if (buffer.size(0) == rows) continue;
       buffer.set_data(torch::from_blob(
-          buffer.data_ptr(), {batch_size, col}, DoNothingDeleter<void>{},
-          torch::TensorOptions().dtype(dtype).device(
+          buffer.data_ptr(), {rows, buffer.size(1)}, DoNothingDeleter<void>{},
+          torch::TensorOptions().dtype(buffer.dtype()).device(
               CUDA_DEVICE(at::cuda::current_device()))));
     }
+  };
+
+  // Batches larger than the staging buffers (big prefill chunks whose
+  // tokens route heavily to one expert) are processed in kMaxTokens-row
+  // slices reusing the same buffers, so arbitrary chunk sizes are safe.
+  auto output = torch::empty({batch_size, hdim}, output_.options());
+  auto elem_size = hidden_states.element_size();
+  const char* src_base = static_cast<const char*>(hidden_states.data_ptr());
+  char* dst_base = static_cast<char*>(output.data_ptr());
+
+  for (int64_t offset = 0; offset < batch_size; offset += kMaxTokens) {
+    int64_t rows = std::min(kMaxTokens, batch_size - offset);
+    cudaMemcpyAsync(input_.data_ptr(), src_base + offset * hdim * elem_size,
+                    rows * hdim * elem_size, cudaMemcpyDeviceToDevice, stream);
+    reshape_rows(buffer_, rows);
+    cudaStreamSynchronize(stream);
+
+    ForwardHelper(stream);
+
+    // Guard: the fused CUTLASS MoE GEMMs are instantiated for
+    // cutlass::arch::Sm80 (CUTLASS 2.x has no BF16 Sm86 tensor-op
+    // specialization), so on Sm86 hardware (e.g. A40) they very rarely
+    // emit a non-finite element from finite inputs+weights — a
+    // nondeterministic, timing-dependent miscomputation (CUDA
+    // launch-blocking masks it entirely). Even a single nan here enters
+    // the residual stream, poisons that token's KV for all later layers,
+    // and ultimately crashes the sampler's multinomial. nan_to_num_ is a
+    // cheap unconditional elementwise pass that neutralizes it (dropping
+    // one rare token's expert contribution) instead of letting it
+    // propagate. See notes: replace with a true Sm86 GEMM config to
+    // remove the underlying kernel bug.
+    output_.nan_to_num_(0.0, 0.0, 0.0);
+    cudaStreamSynchronize(stream);
+
+    cudaMemcpyAsync(dst_base + offset * hdim * elem_size, output_.data_ptr(),
+                    rows * hdim * elem_size, cudaMemcpyDeviceToDevice, stream);
   }
   cudaStreamSynchronize(stream);
-
-  ForwardHelper(stream);
   param_set_ = false;
-  cudaStreamSynchronize(stream);
 
-  auto output = output_.clone();
-
-  // Restore buffers to kMaxTokens shape for next invocation
-  for (auto& buffer : buffer_) {
-    auto shape_vec = buffer.sizes().vec();
-    if (shape_vec.size() != 2) continue;
-    int64_t row = buffer.size(0);
-    int64_t col = buffer.size(1);
-    auto dtype = buffer.dtype();
-
-    if (row == batch_size && batch_size != kMaxTokens) {
-      buffer.set_data(torch::from_blob(
-          buffer.data_ptr(), {kMaxTokens, col}, DoNothingDeleter<void>{},
-          torch::TensorOptions().dtype(dtype).device(
-              CUDA_DEVICE(at::cuda::current_device()))));
-    }
-  }
+  // Restore buffers to kMaxTokens shape for the next invocation.
+  reshape_rows(buffer_, kMaxTokens);
 
   return output;
 }
