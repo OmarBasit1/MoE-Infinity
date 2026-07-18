@@ -93,7 +93,17 @@ class StreamManager:
         finished: bool,
         finish_reason: Optional[str] = None,
     ) -> None:
-        state = self._require_stream(request_id)
+        # A disconnected client's stream generator removes its own entry
+        # from _streams (see _stream_generator's finally) concurrently with
+        # the engine loop thread, which may still be mid-step for that
+        # request's already-in-flight batch. That's an expected race, not a
+        # bug: nobody is listening for this token anymore, so drop it rather
+        # than raising — an unhandled exception here kills the whole engine
+        # loop (and every other in-flight request) for one client's disconnect.
+        with self._lock:
+            state = self._streams.get(request_id)
+        if state is None:
+            return
         if finished and finish_reason is None:
             finish_reason = "stop"
         chunk = self.format_completion_chunk(
