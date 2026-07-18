@@ -179,11 +179,15 @@ def test_request_id_stable_through_swap() -> None:
     scheduler.update_after_step(completed_seq_ids=[], new_decode_seq_ids=[2])
     scheduler.update_after_step(completed_seq_ids=[2], new_decode_seq_ids=[])
 
+    # group_1 was preempted while still PREFILL (its prefill never ran to
+    # completion from the scheduler's point of view), so recovery must
+    # re-prefill it rather than resume decoding over incomplete KV. The
+    # request identity survives the whole swap cycle either way.
     third = scheduler.schedule()
-    assert third.decode_seq_ids == [1]
+    assert third.prefill_seq_ids == [1]
     assert scheduler._running[0].request_id == request_id_1
     assert group_1.request_id == request_id_1
-    assert group_1.sequences[0].status is SequenceStatus.DECODE
+    assert group_1.sequences[0].status is SequenceStatus.PREFILL
 
 
 def test_request_id_format_compatible_with_cp() -> None:

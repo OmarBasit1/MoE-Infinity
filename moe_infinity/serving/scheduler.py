@@ -63,6 +63,11 @@ class Scheduler:
         self._request_map: dict[str, SequenceGroup] = {}
         self._cp_kv_manager: Optional[CPAwareKVManager] = None
         self._active_chunk_group: Optional[SequenceGroup] = None
+        # Sequences that were still mid-prefill when preempted: their KV is
+        # incomplete, so recovery must re-prefill them instead of resuming
+        # decode. Keyed on status at preempt time (not num_computed_tokens,
+        # which is engine-owned and absent in scheduler-only usage).
+        self._preempted_mid_prefill: set[int] = set()
 
     def set_cp_kv_manager(self, manager: CPAwareKVManager) -> None:
         self._cp_kv_manager = manager
@@ -116,9 +121,11 @@ class Scheduler:
                 self.scheduling_mode == "phase_exclusive"
                 and output.prefill_seq_ids
             ):
+                self._reserve_post_step_blocks(output)
                 return output
 
         self._schedule_decodes(output, scheduled_seqs, scheduled_tokens)
+        self._reserve_post_step_blocks(output)
         return output
 
     def _admit_whole_prefill(self, output: SchedulerOutput) -> tuple[int, int]:
@@ -307,6 +314,132 @@ class Scheduler:
                 scheduled_seqs += 1
                 scheduled_tokens += 1
 
+    def _reserve_post_step_blocks(self, output: SchedulerOutput) -> None:
+        """Ensure post-step append_tokens calls cannot exhaust the allocator.
+
+        Every sequence that emits a token this step gets one lookahead
+        slot appended in update_after_step; on a block boundary that
+        allocates a fresh block, and BlockAllocator raises when none are
+        free — which would kill the engine loop. Guarantee capacity up
+        front: swap out the youngest running groups if needed, and as a
+        last resort simply don't schedule the needy decodes this step
+        (they retry once blocks free up).
+        """
+        block_size = self.kv_cache.block_size
+
+        prefill_needs = 0
+        for seq_id, chunk in zip(
+            output.prefill_seq_ids, output.prefill_chunk_sizes
+        ):
+            sequence = self._sequence_map.get(seq_id)
+            if sequence is None:
+                continue
+            finishes = (
+                sequence.num_computed_tokens + chunk
+                >= sequence.prompt_length
+            )
+            if finishes and sequence.prompt_length % block_size == 0:
+                prefill_needs += 1
+
+        needy_decodes: list[int] = []
+        for seq_id in output.decode_seq_ids:
+            sequence = self._sequence_map.get(seq_id)
+            if (
+                sequence is not None
+                and sequence.num_computed_tokens % block_size == 0
+            ):
+                needy_decodes.append(seq_id)
+
+        def free_blocks() -> int:
+            return self.kv_cache.block_allocator.num_free_blocks
+
+        if prefill_needs + len(needy_decodes) <= free_blocks():
+            return
+
+        prefill_seq_ids = set(output.prefill_seq_ids)
+        while prefill_needs + len(needy_decodes) > free_blocks():
+            preempted = self._preempt_youngest_running_group(
+                exclude_seq_ids=prefill_seq_ids
+            )
+            if not preempted:
+                break
+            output.preempted_seq_ids.extend(preempted)
+            preempted_set = set(preempted)
+            removed = [
+                seq_id
+                for seq_id in output.decode_seq_ids
+                if seq_id in preempted_set
+            ]
+            if removed:
+                output.decode_seq_ids = [
+                    seq_id
+                    for seq_id in output.decode_seq_ids
+                    if seq_id not in preempted_set
+                ]
+                output.num_decode_tokens -= len(removed)
+                needy_decodes = [
+                    seq_id
+                    for seq_id in needy_decodes
+                    if seq_id not in preempted_set
+                ]
+
+        while prefill_needs + len(needy_decodes) > free_blocks() and (
+            needy_decodes
+        ):
+            victim = needy_decodes.pop()
+            output.decode_seq_ids.remove(victim)
+            output.num_decode_tokens -= 1
+
+    def _preempt_youngest_running_group(
+        self, exclude_seq_ids: set[int]
+    ) -> list[int]:
+        """Swap out the most recently admitted eligible running group.
+
+        Skips groups that are contributing prefill work this step and
+        groups still mid-prefill (their recovery path assumes completed
+        prefill). Youngest-first minimizes wasted work relative to
+        evicting the head-of-line group that is closest to finishing.
+        """
+        for idx in range(len(self._running) - 1, -1, -1):
+            group = self._running[idx]
+            if any(
+                sequence.seq_id in exclude_seq_ids
+                for sequence in group.sequences
+            ):
+                continue
+            if any(
+                sequence.status is SequenceStatus.PREFILL
+                for sequence in group.sequences
+            ):
+                continue
+
+            preempted_seq_ids: list[int] = []
+            for sequence in group.sequences:
+                if sequence.status is not SequenceStatus.DECODE:
+                    continue
+                try:
+                    self.kv_cache.swap_out(sequence.seq_id)
+                except KeyError:
+                    pass
+                self.kv_cache.free_gpu_blocks(sequence.seq_id)
+                sequence.set_status(SequenceStatus.SWAPPED)
+                preempted_seq_ids.append(sequence.seq_id)
+
+            if preempted_seq_ids:
+                del self._running[idx]
+                self._swapped.append(group)
+                return preempted_seq_ids
+
+        return []
+
+    def _group_of(self, seq_id: int) -> Optional[SequenceGroup]:
+        for group in self._request_map.values():
+            if any(
+                sequence.seq_id == seq_id for sequence in group.sequences
+            ):
+                return group
+        return None
+
     def update_after_step(
         self,
         completed_seq_ids: list[int],
@@ -327,6 +460,25 @@ class Scheduler:
                     self.kv_cache.append_tokens(seq_id, num_new_tokens=1)
                 except KeyError:
                     pass
+                except RuntimeError:
+                    # Allocator exhausted despite the scheduling-time
+                    # reservation (possible when swap-in consumed blocks
+                    # this step). Free capacity by swapping out another
+                    # group and retry; if nothing can be freed, the
+                    # cache genuinely cannot hold even this one
+                    # sequence, so fail loudly.
+                    own_group = self._group_of(seq_id)
+                    own_ids = (
+                        {s.seq_id for s in own_group.sequences}
+                        if own_group is not None
+                        else {seq_id}
+                    )
+                    if self._preempt_youngest_running_group(
+                        exclude_seq_ids=own_ids
+                    ):
+                        self.kv_cache.append_tokens(seq_id, num_new_tokens=1)
+                    else:
+                        raise
 
         for seq_id in completed:
             sequence = self._sequence_map.get(seq_id)
@@ -409,6 +561,8 @@ class Scheduler:
                 ):
                     continue
 
+                if sequence.status is SequenceStatus.PREFILL:
+                    self._preempted_mid_prefill.add(sequence.seq_id)
                 try:
                     self.kv_cache.swap_out(sequence.seq_id)
                 except KeyError:
@@ -459,10 +613,27 @@ class Scheduler:
                 continue
 
             for sequence in swapped_sequences:
-                sequence.set_status(SequenceStatus.DECODE)
+                if sequence.seq_id in self._preempted_mid_prefill:
+                    # A sequence preempted mid-prefill has no complete KV
+                    # to resume decoding from; recovering it as DECODE
+                    # would attend over never-written positions. Reset it
+                    # for a full re-prefill instead. (Preemption excludes
+                    # mid-prefill groups, so this is defensive.)
+                    self._preempted_mid_prefill.discard(sequence.seq_id)
+                    self.kv_cache.free_sequence(sequence.seq_id)
+                    sequence.num_computed_tokens = 0
+                    sequence.set_status(SequenceStatus.WAITING)
+                else:
+                    sequence.set_status(SequenceStatus.DECODE)
 
             _ = self._swapped.remove(group)
-            self._running.appendleft(group)
+            if any(
+                sequence.status is SequenceStatus.WAITING
+                for sequence in group.sequences
+            ):
+                self._waiting.appendleft(group)
+            else:
+                self._running.appendleft(group)
 
     def _prune_finished_and_cancelled_requests(self) -> None:
         active_requests: dict[str, SequenceGroup] = {}
@@ -507,6 +678,7 @@ class Scheduler:
         _ = self._request_map.pop(group.request_id, None)
         for sequence in group.sequences:
             _ = self._sequence_map.pop(sequence.seq_id, None)
+            self._preempted_mid_prefill.discard(sequence.seq_id)
 
     def _required_blocks(self, sequence: SequenceData) -> int:
         if sequence.prompt_length == 0:
