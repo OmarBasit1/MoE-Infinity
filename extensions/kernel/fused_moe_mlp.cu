@@ -43,9 +43,12 @@ using SiLUMulEpilogue =
 
 // ---------------------------------------------------------------------------
 // Small-K path (K-tile=32): best for H≤2048
-// NOTE: CUTLASS 2.x DefaultGemm only specialises on Sm80 for BF16 tensor ops;
-// Sm86 has no matching partial specialisation in this version. The binary is
-// still compiled with -gencode arch=compute_86,code=sm_86 so PTX is optimal.
+// NOTE: ArchTag=Sm80 is correct and standard here, including on Sm86 hardware
+// (A40/A10/RTX30xx): Sm80/Sm86/Sm89 share the same Ampere tensor-op kernel,
+// and ArchTag denotes the minimum arch the kernel requires, not an exact
+// match (confirmed by CUTLASS maintainers, github.com/NVIDIA/cutlass/issues/1181).
+// Device-specific codegen comes from nvcc's -gencode flags, which setup.py
+// already sets to arch=compute_86,code=sm_86 for optimal Sm86 binaries.
 // ---------------------------------------------------------------------------
 
 // GEMM0: gate_buf = input @ gate_proj^T

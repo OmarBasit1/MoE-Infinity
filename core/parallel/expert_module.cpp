@@ -146,18 +146,25 @@ torch::Tensor MoEMLP::forward(torch::Tensor hidden_states,
 
     ForwardHelper(stream);
 
-    // Guard: the fused CUTLASS MoE GEMMs are instantiated for
-    // cutlass::arch::Sm80 (CUTLASS 2.x has no BF16 Sm86 tensor-op
-    // specialization), so on Sm86 hardware (e.g. A40) they very rarely
-    // emit a non-finite element from finite inputs+weights — a
-    // nondeterministic, timing-dependent miscomputation (CUDA
-    // launch-blocking masks it entirely). Even a single nan here enters
-    // the residual stream, poisons that token's KV for all later layers,
-    // and ultimately crashes the sampler's multinomial. nan_to_num_ is a
-    // cheap unconditional elementwise pass that neutralizes it (dropping
-    // one rare token's expert contribution) instead of letting it
-    // propagate. See notes: replace with a true Sm86 GEMM config to
-    // remove the underlying kernel bug.
+    // Guard: the fused CUTLASS MoE GEMMs very rarely emit a non-finite
+    // element from finite inputs+weights — a nondeterministic,
+    // timing-dependent miscomputation (CUDA launch-blocking masks it
+    // entirely, pointing at a race/uninitialized-read rather than the
+    // GEMM's numerics). NOT caused by the arch tag: ArchTag=Sm80 is the
+    // correct, standard choice on Sm86 hardware (e.g. A40) too — Sm80,
+    // Sm86, and Sm89 share the same Ampere tensor-op kernel, and nvcc's
+    // -gencode=arch=compute_86,code=sm_86 already produces native Sm86
+    // codegen (confirmed by CUTLASS maintainers,
+    // github.com/NVIDIA/cutlass/issues/1181). The true root cause is still
+    // open; likely suspects are a stale/uninitialized read of the
+    // intermediate gate_buf/fused_out staging buffers or a stream-ordering
+    // gap between the three chained GEMMs at small M. Even a single nan
+    // here enters the residual stream, poisons that token's KV for all
+    // later layers, and ultimately crashes the sampler's multinomial.
+    // nan_to_num_ is a cheap unconditional elementwise pass that
+    // neutralizes it (dropping one rare token's expert contribution)
+    // instead of letting it propagate — keep this guard regardless of
+    // whether the root cause above is ever pinned down.
     output_.nan_to_num_(0.0, 0.0, 0.0);
     cudaStreamSynchronize(stream);
 
