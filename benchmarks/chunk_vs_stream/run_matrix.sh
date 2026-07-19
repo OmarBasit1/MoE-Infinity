@@ -165,7 +165,7 @@ case $cmd in
     for mode in $modes; do
       start_server_ready "$mode" probe || continue
       check_server_health "$mode" probe; check_numa_placement
-      run_bench "$mode" probe 50 --request-rate inf --max-concurrency 16 \
+      run_bench "$mode" probe 100 --request-rate inf --max-concurrency 16 \
         --metadata "mode=$mode" stage=probe
       stop_server
     done

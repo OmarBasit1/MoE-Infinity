@@ -281,17 +281,21 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
     auto expert_node = experts_[expert_idx][layer_idx];
 
     if (args.wait_for_prefetch) {
-      while (expert_node->node->exec_state.load(std::memory_order_acquire) !=
-                 NodeExecState::IDLE &&
+      // Retry the CAS itself in the loop (not just a load-then-CAS snapshot
+      // check): another thread can win the CAS in the window between this
+      // thread observing IDLE and actually claiming it, since the prior
+      // load+CAS pair wasn't atomic together. Ignoring that race let this
+      // thread proceed as if it owned the node when it didn't, risking a
+      // double-dispatch or a concurrent SetDevice() on the same node.
+      auto expected = NodeExecState::IDLE;
+      while (!expert_node->node->exec_state.compare_exchange_strong(
+                 expected, NodeExecState::FETCHING,
+                 std::memory_order_acq_rel) &&
              !main_thread_stop_flag_.load(std::memory_order_acquire)) {
+        expected = NodeExecState::IDLE;
         std::this_thread::sleep_for(std::chrono::microseconds(10));
       }
       if (main_thread_stop_flag_.load(std::memory_order_acquire)) break;
-      {
-        auto expected = NodeExecState::IDLE;
-        expert_node->node->exec_state.compare_exchange_strong(
-            expected, NodeExecState::FETCHING, std::memory_order_acq_rel);
-      }
       expert_node->node->pending_dispatches.fetch_sub(
           1, std::memory_order_acq_rel);
       if (expert_node->node->device.is_cuda()) {

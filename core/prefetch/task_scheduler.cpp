@@ -281,6 +281,12 @@ bool ArcherTaskPool::RemoveCachedSparseNode(const NodePtr& node,
   DLOG_TRACE("RemoveCachedSparseNode: {} {}MB {}MB {}", device_id,
              cache_size / MB, cache_limit / MB, device_nodes.size());
 
+  // Diagnostic (temporary): break down why candidates are skipped when
+  // eviction fails to free enough room, to distinguish genuine concurrent
+  // busy-ness from a node stuck at a non-IDLE exec_state forever (a leak).
+  size_t skip_candidates = 0, skip_nodes_exec = 0, skip_pending = 0,
+         skip_cas_race = 0, evicted_count = 0;
+
   if (cache_size > cache_limit) {
     std::vector<std::size_t> node_access_time;
     std::vector<std::size_t> node_index(device_nodes.size());
@@ -298,10 +304,12 @@ bool ArcherTaskPool::RemoveCachedSparseNode(const NodePtr& node,
       {
         std::lock_guard<std::mutex> lock(this->candidates_mutex_);
         if (candidates_.find(n) != candidates_.end() && !n->is_overflow) {
+          skip_candidates++;
           continue;
         }
       }
       if (nodes_exec.find(n) != nodes_exec.end()) {
+        skip_nodes_exec++;
         continue;
       }
       // A dispatch may already be queued waiting for this exact node to go
@@ -310,6 +318,7 @@ bool ArcherTaskPool::RemoveCachedSparseNode(const NodePtr& node,
       // existed, could race with on-demand dispatch expecting it to stay
       // resident. Skip it and let the waiter proceed instead.
       if (n->pending_dispatches.load(std::memory_order_acquire) != 0) {
+        skip_pending++;
         continue;
       }
       {
@@ -320,8 +329,11 @@ bool ArcherTaskPool::RemoveCachedSparseNode(const NodePtr& node,
           n->SetDevice(n->default_host);
           n->exec_state.store(NodeExecState::IDLE, std::memory_order_release);
           cache_size -= n->byte_size;
+          evicted_count++;
           if ((node->io_state & NODE_STATE_VISITED) == 0)
             node->unused_count += 1;
+        } else {
+          skip_cas_race++;
         }
       }
       if (cache_size <= cache_limit) {
@@ -334,7 +346,17 @@ bool ArcherTaskPool::RemoveCachedSparseNode(const NodePtr& node,
   DLOG_TRACE("RemoveCachedSparseNode: {}MB {}MB {} {}us", cache_size / MB,
              cache_limit / MB, node->str(), end_time - start_time);
 
-  return cache_size <= cache_limit;
+  bool made_room = cache_size <= cache_limit;
+  if (!made_room) {
+    DLOG_WARN(
+        "RemoveCachedSparseNode: failed to free enough room. device_id ",
+        device_id, " device_nodes ", device_nodes.size(), " evicted ",
+        evicted_count, " skip_candidates ", skip_candidates,
+        " skip_nodes_exec ", skip_nodes_exec, " skip_pending ", skip_pending,
+        " skip_cas_race ", skip_cas_race, " candidates_size ",
+        candidates_.size(), " nodes_exec_size ", nodes_exec.size());
+  }
+  return made_room;
 }
 
 bool ArcherTaskPool::RemoveCachedDenseNode(const NodePtr& node) {
