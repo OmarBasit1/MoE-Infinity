@@ -126,8 +126,6 @@ class ExpertDispatcher : public base::noncopyable {
   void OutputFunc(ExecArgs args, torch::Tensor output, torch::Tensor token_mask,
                   int gpu_id);
 
-  ExpertNodePtr FindExpertEvict(int gpu_id);
-
  private:
   std::vector<std::unique_ptr<base::Thread>> threads_;
   std::mutex mutex_;
@@ -176,10 +174,6 @@ class ExpertDispatcher : public base::noncopyable {
   // are ordered-before the (non-blocking) exec-stream accumulation.
   cudaEvent_t input_ready_event_ = nullptr;
 
-  std::vector<int64_t> cache_sizes_;
-  std::vector<std::unordered_set<uint64_t>> cached_experts_;
-
-  int cache_capacity_ = 0;
   int num_threads_ = 1;
 
   std::vector<MoEMLP*> modules_;

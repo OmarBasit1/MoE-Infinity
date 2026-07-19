@@ -33,7 +33,6 @@ ExpertDispatcher::ExpertDispatcher(int num_experts, int num_layers, int dtype,
       cache_cv_(kNumDevices()),
       input_queue_(kNumDevices()),
       exec_queue_(kNumDevices()),
-      cached_experts_(kNumDevices()),
       num_threads_(num_threads),
       modules_(kNumDevices() * num_threads, nullptr) {
   main_thread_stop_flag_.store(false);
@@ -53,10 +52,6 @@ ExpertDispatcher::ExpertDispatcher(int num_experts, int num_layers, int dtype,
     std::string thread_name = "GPUFetchFunc" + std::to_string(i);
     threads_.emplace_back(new base::Thread(thread_func, thread_name));
     threads_.back()->start();
-
-    auto cache_limit =
-        kTopologyHandle->GetSparseCacheLimit(torch::Device(torch::kCUDA, i));
-    cache_sizes_.push_back(cache_limit);
   }
 
   for (int i = 0; i < kNumDevices() * num_threads; ++i) {
@@ -243,26 +238,6 @@ void ExpertDispatcher::ClearExpertCacheCounts() {
 //   }
 // }
 
-ExpertNodePtr ExpertDispatcher::FindExpertEvict(int gpu_id) {
-  uint64_t min_visit_count = INT_MAX;
-  ExpertNodePtr evict_expert_node = nullptr;
-
-  for (auto& key : cached_experts_[gpu_id]) {
-    auto layer_idx = key >> 32;
-    auto expert_idx = key & 0xFFFFFFFF;
-    auto node = experts_[expert_idx][layer_idx]->node;
-    if (node == nullptr) continue;
-    if (node->device.is_cuda() && node->incache_visit_count < min_visit_count &&
-        node->pending_dispatches.load(std::memory_order_acquire) == 0 &&
-        node->exec_state.load(std::memory_order_acquire) ==
-            NodeExecState::IDLE) {
-      evict_expert_node = experts_[expert_idx][layer_idx];
-      min_visit_count = node->incache_visit_count;
-    }
-  }
-  return evict_expert_node;
-}
-
 void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
 #ifndef NVTX_DISABLE
   nvtx3::scoped_range r("gpu_fetch");
@@ -336,121 +311,56 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
 
     bool cache_hit = expert_node->node->device.is_cuda();
 
-    // std::cerr << "ExpertDispatcher::GPUFetchFunc: gpu_id " << gpu_id
-    //           << " layer_idx " << layer_idx << " expert_idx " << expert_idx
-    //           << " cache_hit " << cache_hit << " node "
-    //           << expert_node->node->device.str() << std::endl;
     DLOG_DEBUG("ExpertDispatcher::GPUFetchFunc: gpu_id ", gpu_id, " layer_idx ",
-               layer_idx, " expert_idx ", expert_idx, "cache_hit ", cache_hit,
-               "cache_size ", cache_sizes_[gpu_id], " incache count ",
-               cached_experts_[gpu_id].size());
+               layer_idx, " expert_idx ", expert_idx, "cache_hit ", cache_hit);
 
-    if (!cache_hit && cache_sizes_[gpu_id] < expert_node->node->byte_size) {
-      if (batch_size > 1) {
-        // force fetch to GPU regardless of cache size, only for prefill
-        // only one extra cache slot for prefill
-        DLOG_DEBUG("overloading expert cache: gpu_id ", gpu_id, " cache size ",
-                   cache_sizes_[gpu_id], " incache count ",
-                   cached_experts_[gpu_id].size(), " layer_idx ", layer_idx,
-                   " expert_idx ", expert_idx);
-        while (gpu_overload_[gpu_id].load(std::memory_order_acquire) &&
-               !main_thread_stop_flag_.load(std::memory_order_acquire)) {
-          std::this_thread::sleep_for(std::chrono::microseconds(1));
-        }
-        if (main_thread_stop_flag_.load(std::memory_order_acquire)) {
-          break;
-        }
-        gpu_overload_[gpu_id].store(true, std::memory_order_release);
-      } else {
-        // find the expert in gpu and min incache_visit_count
-        ExpertNodePtr evict_expert_node = FindExpertEvict(gpu_id);
-        if (evict_expert_node == nullptr) {
-          // wait for notification that cache is available
-          DLOG_WARN(
-              "All cached expert locked, waiting for cache to be available. "
-              "gpu_id ",
-              gpu_id, " cache size ", cache_sizes_[gpu_id], " incache count ",
-              cached_experts_[gpu_id].size(), " layer_idx ", layer_idx,
-              " expert_idx ", expert_idx);
-          {
+    if (!cache_hit) {
+      // Node::device (guarded by exec_state) is the single source of truth
+      // for GPU expert residency; GetSparseCacheSize/GetSparseCacheLimit read
+      // it directly rather than through a private mirror, so this stays in
+      // sync with evictions performed by the speculative-prefetch task
+      // scheduler (ArcherTaskPool), which reads the same state.
+      bool over_budget =
+          kTopologyHandle->GetSparseCacheSize(device) +
+              expert_node->node->byte_size >
+          kTopologyHandle->GetSparseCacheLimit(device);
+      if (over_budget) {
+        if (batch_size > 1) {
+          // force fetch to GPU regardless of cache size, only for prefill
+          // only one extra cache slot for prefill
+          DLOG_DEBUG("overloading expert cache: gpu_id ", gpu_id,
+                     " layer_idx ", layer_idx, " expert_idx ", expert_idx);
+          while (gpu_overload_[gpu_id].load(std::memory_order_acquire) &&
+                 !main_thread_stop_flag_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::microseconds(1));
+          }
+          if (main_thread_stop_flag_.load(std::memory_order_acquire)) {
+            break;
+          }
+          gpu_overload_[gpu_id].store(true, std::memory_order_release);
+        } else {
+          // Evict through the same shared mechanism the speculative
+          // prefetcher uses (ArcherTaskPool::RemoveCachedSparseNode), so
+          // there is exactly one eviction implementation and one bookkeeping
+          // of GPU residency. See core/prefetch/task_scheduler.cpp.
+          bool made_room =
+              kTaskPool->RemoveCachedSparseNode(expert_node->node, gpu_id);
+          if (!made_room) {
+            DLOG_WARN(
+                "Expert cache over budget, waiting for cache to be "
+                "available. gpu_id ",
+                gpu_id, " layer_idx ", layer_idx, " expert_idx ", expert_idx);
             std::unique_lock<std::mutex> lock(cache_mutex_[gpu_id]);
             cache_cv_[gpu_id].wait(lock, [&] {
-              return main_thread_stop_flag_.load(std::memory_order_acquire) ||
-                     FindExpertEvict(gpu_id) != nullptr;
+              return main_thread_stop_flag_.load(
+                         std::memory_order_acquire) ||
+                     kTaskPool->RemoveCachedSparseNode(expert_node->node,
+                                                       gpu_id);
             });
           }
           if (main_thread_stop_flag_.load(std::memory_order_acquire)) break;
-          evict_expert_node = FindExpertEvict(gpu_id);
-        }
-        // auto num_layers = experts_[0].size();
-        // auto num_experts = experts_.size();
-
-        // for (size_t i = 0; i < num_experts; ++i) {
-        //   for (size_t j = 0; j < num_layers; ++j) {
-        // auto node = experts_[i][j]->node;
-        // if (node == nullptr) {
-        //   // std::cerr << "ExpertDispatcher::GPUFetchFunc: node is nullptr"
-        //   //           << " layer_idx " << j << " expert_idx " << i <<
-        //   //           std::endl;
-        //   continue;
-        // }
-        // if (node->device.is_cuda() &&
-        //     node->incache_visit_count < min_visit_count &&
-        //     node->mutex.try_lock()) {
-        //   evict_node = node;
-        //   min_visit_count = node->incache_visit_count;
-        //   node->mutex.unlock();
-        //   // std::cerr << "ExpertDispatcher::GPUFetchFunc: evict node "
-        //   //           << evict_node->device.str() << " incache_visit_count "
-        //   //           << min_visit_count << std::endl;
-        // }
-        //   }
-        // }
-        if (evict_expert_node == nullptr) {
-          for (int retry = 0;
-               retry < 100 && evict_expert_node == nullptr &&
-               !main_thread_stop_flag_.load(std::memory_order_acquire);
-               ++retry) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            evict_expert_node = FindExpertEvict(gpu_id);
-          }
-          if (main_thread_stop_flag_.load(std::memory_order_acquire)) break;
-          DLOG_FATAL_IF(
-              evict_expert_node == nullptr,
-              "ExpertDispatcher::GPUFetchFunc: evict_node is nullptr after "
-              "retries, gpu_id",
-              gpu_id, "cache size", cache_sizes_[gpu_id], "in cache count",
-              cached_experts_[gpu_id].size());
-        }
-
-        DLOG_DEBUG("evicting expert: gpu_id ", gpu_id, " cache size ",
-                   cache_sizes_[gpu_id], " incache count ",
-                   cached_experts_[gpu_id].size(), " layer_idx ", layer_idx,
-                   " expert_idx ", expert_idx);
-
-        auto evict_node = evict_expert_node->node;
-        evict_node->SetDevice(evict_node->default_host);
-        cache_sizes_[gpu_id] += evict_node->byte_size;
-        int64_t evict_layer_idx = evict_expert_node->layer_idx;
-        int64_t evict_expert_idx = evict_expert_node->expert_idx;
-
-        // std::lock_guard<std::mutex> lock(cache_mutex_[gpu_id]);
-        uint64_t evict_key = (evict_layer_idx << 32) + evict_expert_idx;
-        auto it = cached_experts_[gpu_id].find(evict_key);
-        if (it != cached_experts_[gpu_id].end()) {
-          cached_experts_[gpu_id].erase(it);
-        } else {
-          DLOG_FATAL(
-              "ExpertDispatcher::GPUFetchFunc: evict_key not found. layer_idx ",
-              evict_layer_idx, " expert_idx ", evict_expert_idx);
         }
       }
-    }
-
-    if (!gpu_overload_[gpu_id].load(std::memory_order_acquire)) {
-      cache_sizes_[gpu_id] -= expert_node->node->byte_size;
-      uint64_t key = (layer_idx << 32) + expert_idx;
-      cached_experts_[gpu_id].insert(key);
     }
 
     cudaEvent_t transfer_done = nullptr;
@@ -581,9 +491,8 @@ void ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
   if (args.evict) {
     args.expert_node->node->SetDevice(args.expert_node->node->default_host,
                                       true, nullptr);
-    DLOG_DEBUG("pop out overloaded expert cache_sizes_[gpu_id] ",
-               cache_sizes_[gpu_id], "gpu_id ", gpu_id, "layer_idx ", layer_idx,
-               "expert_idx ", expert_idx);
+    DLOG_DEBUG("pop out overloaded expert gpu_id ", gpu_id, "layer_idx ",
+               layer_idx, "expert_idx ", expert_idx);
     gpu_overload_[gpu_id].store(false, std::memory_order_release);
   }
   cache_cv_[gpu_id].notify_all();

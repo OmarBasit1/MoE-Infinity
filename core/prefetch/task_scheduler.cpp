@@ -269,11 +269,11 @@ bool ArcherTaskPool::RemoveCachedSparseNode(const NodePtr& node,
       torch::Device(torch::kCUDA, device_id));
   cache_limit -= node->byte_size;
 
-  int64_t cache_size = 0;
+  int64_t cache_size =
+      kTopologyHandle->GetSparseCacheSize(torch::Device(torch::kCUDA, device_id));
   NodePtrList device_nodes;
   for (auto& n : nodes) {
     if (n->device.is_cuda() && (n->device.index() == device_id)) {
-      cache_size += n->byte_size;
       device_nodes.push_back(n);
     }
   }
@@ -302,6 +302,14 @@ bool ArcherTaskPool::RemoveCachedSparseNode(const NodePtr& node,
         }
       }
       if (nodes_exec.find(n) != nodes_exec.end()) {
+        continue;
+      }
+      // A dispatch may already be queued waiting for this exact node to go
+      // IDLE (ExpertDispatcher::Enqueue's wait_for_prefetch path); evicting
+      // it here would immediately force a re-fetch and, before this check
+      // existed, could race with on-demand dispatch expecting it to stay
+      // resident. Skip it and let the waiter proceed instead.
+      if (n->pending_dispatches.load(std::memory_order_acquire) != 0) {
         continue;
       }
       {

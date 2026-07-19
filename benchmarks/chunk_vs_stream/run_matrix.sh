@@ -40,16 +40,25 @@ NUMACTL="$MOE_ENV/numactl --cpunodebind=1 --localalloc"
 # allocated BOTH the custom-kernel k_cache/v_cache AND FlashInfer's
 # _fi_kv_cache, even though the former is dead weight once FlashInfer is
 # active (written, never read) — doubling real KV memory use. Both are
-# fixed, but a live server still touches more distinct experts under real
-# traffic than a short synthetic request does, so 0.65/0.15 OOM'd on the
-# full server (uvicorn + streaming) even though it fit a standalone
-# single-request harness. These values are confirmed safe end-to-end
-# through the real server; retune upward carefully if more headroom is
-# confirmed.
+# fixed. 0.55/0.08 was then found to be too SMALL in the other direction:
+# Qwen3-Coder-30B-A3B has 128 experts x 48 layers = 6144 total expert slots
+# (~9MB each, bf16, hidden=2048/intermediate=768) — 0.55 only caches ~1200-1270
+# of them (~20%), causing pathological LRU thrashing ("All cached expert
+# locked, waiting for cache to be available") that inflated single-request
+# latency to 15-20+ minutes. 0.60 verified (2026-07-18, quick greedy +
+# ignore_eos health check) to eliminate the thrashing entirely — zero lock
+# warnings, zero FreeMemory errors, GPU settled at ~34.8/46 GiB, both
+# requests completed in well under a minute combined. Retune only with a
+# fresh OOM check under real multi-request traffic, not just this 2-request
+# probe.
 COMMON="--model $MODEL --offload-dir /export3/obasit/ClusterMoE/moe_infinity_offload \
-  --device-memory-ratio 0.55 --kv-cache-memory-ratio 0.08 --host-memory-ratio 0.9 \
-  --prefetch --speculative-prefetch --speculative-prefetch-overlap --num-threads 4 \
+  --device-memory-ratio 0.60 --kv-cache-memory-ratio 0.08 --host-memory-ratio 0.9 \
+  --prefetch --speculative-prefetch --num-threads 4 \
   --max-batch-size 16 --port $PORT"
+# --speculative-prefetch-overlap dropped: smoke test hit its documented cache-
+# pressure failure mode ("All cached expert locked, waiting for cache to be
+# available") within ~1 min of steady traffic, driving TTFT to 15+ min/req.
+# Applied to all modes equally per the plan's contingency.
 CHUNKED="--scheduling-mode chunked --prefill-chunk-size 1024 --max-tokens-per-step 1024"
 PHASE_EXCLUSIVE="--scheduling-mode phase_exclusive --max-tokens-per-step 8192"
 PLAIN="--scheduling-mode plain --max-tokens-per-step 8192"

@@ -800,6 +800,17 @@ std::int64_t ArcherTopologyHandle::GetSparseCacheLimit(
   return sparse_cache_size;
 }
 
+std::int64_t ArcherTopologyHandle::GetSparseCacheSize(
+    const torch::Device& device) {
+  std::int64_t cache_size = 0;
+  for (auto& node : GetSparseNodes()) {
+    if (node->device.is_cuda() && node->device.index() == device.index()) {
+      cache_size += node->byte_size;
+    }
+  }
+  return cache_size;
+}
+
 std::tuple<std::size_t, std::size_t>
 ArcherTopologyHandle::GetNumLayersAndExperts() {
   std::lock_guard<std::mutex> lock(mutex_);

@@ -188,6 +188,7 @@ class ArcherTopologyHandle : public base::noncopyable {
   std::tuple<std::size_t, std::size_t> GetNumLayersAndExperts();
 
   std::int64_t GetSparseCacheLimit(const torch::Device& device);
+  std::int64_t GetSparseCacheSize(const torch::Device& device);
 
   std::size_t GetNumberOfStages() const noexcept {
     return pipeline_.stages.size();
